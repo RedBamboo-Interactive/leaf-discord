@@ -10,12 +10,13 @@
          Library projects do not otherwise copy NuGet runtime dependencies beside
          their assembly, so Discord.Net and its transitive DLLs would be absent. -->
     <EnableDynamicLoading>true</EnableDynamicLoading>
-    <!-- Local workspace convention used by RedLeaf's dev-plugin reload endpoint:
-         prefer an adjacent SDK checkout, while release builds can still pass an
-         explicit LeafSdkProject or restore the published package. -->
-    <LeafSdkProject Condition="'$(LeafSdkProject)' == '' And Exists('..\..\..\leaf-sdk\src\Leaf.Sdk\Leaf.Sdk.csproj')">..\..\..\leaf-sdk\src\Leaf.Sdk\Leaf.Sdk.csproj</LeafSdkProject>
-    <LeafSdkProject Condition="'$(LeafSdkProject)' == '' And Exists('..\..\..\redleaf\src\Leaf.Sdk\Leaf.Sdk.csproj')">..\..\..\redleaf\src\Leaf.Sdk\Leaf.Sdk.csproj</LeafSdkProject>
   </PropertyGroup>
+
+  <PropertyGroup>
+    <_LeafSdkStandalonePackage>true</_LeafSdkStandalonePackage>
+  </PropertyGroup>
+
+  <Import Project="../../LeafSdkResolution.targets" />
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
@@ -27,7 +28,7 @@
        publish output (shipping a copy breaks ILeafPlugin type identity).
        Working against a kernel checkout instead? Build with
        -p:LeafSdkProject=<path>\src\Leaf.Sdk\Leaf.Sdk.csproj -->
-  <ItemGroup Condition="'$(LeafSdkProject)' == ''">
+  <ItemGroup Condition="'$(_LeafSdkUsePackage)' == 'true'">
     <PackageReference Include="Leaf.Sdk" Version="0.1.*" />
   </ItemGroup>
   <ItemGroup Condition="'$(LeafSdkProject)' != ''">
