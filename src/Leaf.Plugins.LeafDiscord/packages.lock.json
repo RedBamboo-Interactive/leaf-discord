@@ -13,6 +13,24 @@
           "Discord.Net.Rest": "3.20.1"
         }
       },
+      "libdave": {
+        "type": "Direct",
+        "requested": "[1.3.0, )",
+        "resolved": "1.3.0",
+        "contentHash": "HO/+dwGxx0H1H+kv1qkcO5n+Hh0Tv86SE+toASAC7qTnSaqRp67P88kscJjKIDXfQcXTPVb7tyBrnR1Qp83ZIA=="
+      },
+      "libsodium": {
+        "type": "Direct",
+        "requested": "[1.0.22, )",
+        "resolved": "1.0.22",
+        "contentHash": "KPD9SloJFclrsjnhABu7dzWrcyYkwPbvx5l1gRSPAX/0n+OBtSiVCKtGFv4n+ecWUHU0tCG9LSSwoZZx673zBQ=="
+      },
+      "OpusSharp.Natives": {
+        "type": "Direct",
+        "requested": "[1.6.1.4, )",
+        "resolved": "1.6.1.4",
+        "contentHash": "tZBCuOp42RH51ri6Up2sOj64EpOrCAAq36ZmuwSAT/nKjfg0x4HR4D0AgChztgvJQTK9C/MZ9J2WIjUzkvgesg=="
+      },
       "Discord.Net.Core": {
         "type": "Transitive",
         "resolved": "3.20.1",

@@ -65,6 +65,7 @@ public static partial class DiscordEndpoints
     public static void Map(RouteGroupBuilder group)
     {
         MapOutreachApprovals(group);
+        MapVoice(group);
         group.MapGet("/config", async (
             IAuthContext auth, DiscordBotConfigurationStore configurations,
             DiscordAgentResolver agents,

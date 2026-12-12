@@ -483,6 +483,15 @@ public sealed class DiscordBotService(
         return await runtime.FindAnnouncementsChannelIdAsync(guildId, ct);
     }
 
+    internal IEnumerable<DiscordVoiceDestination> VoiceDestinations(Guid botId)
+        => runtimes.TryGetValue(botId, out var runtime) ? runtime.VoiceDestinations() : [];
+
+    internal Task RunVoiceAsync(Guid botId, ulong guildId, ulong channelId,
+        Func<DiscordVoiceConnection, CancellationToken, Task> use, CancellationToken ct)
+        => runtimes.TryGetValue(botId, out var runtime)
+            ? runtime.RunVoiceAsync(guildId, channelId, use, ct)
+            : throw new InvalidOperationException("The selected bot is offline.");
+
     public async Task<IReadOnlyList<JsonObject>> ListGuildNavigationAsync(
         Guid botId, CancellationToken ct = default)
     {
@@ -785,8 +794,8 @@ public sealed class DiscordBotService(
         => DiscordBotRuntime.DescribeDisconnect(exception);
 
     internal static DiscordSocketConfig CreateSocketConfig(
-        string presenceContextMode, bool commonsMembershipEvents = false)
-        => DiscordBotRuntime.CreateSocketConfig(presenceContextMode, commonsMembershipEvents);
+        string presenceContextMode, bool commonsMembershipEvents = false, bool voiceEnabled = false)
+        => DiscordBotRuntime.CreateSocketConfig(presenceContextMode, commonsMembershipEvents, voiceEnabled);
 
     internal static void ValidateExistingBindingTarget(
         DiscordBinding binding, IReadOnlySet<string> dmAllowlist)
@@ -1010,6 +1019,21 @@ internal sealed class DiscordBotRuntime(
             .Take(2)
             .ToArray();
         return matches.Length == 1 ? matches[0] : null;
+    }
+
+    private readonly DiscordVoiceTransport voice = new();
+
+    internal IEnumerable<DiscordVoiceDestination> VoiceDestinations()
+        => client is { ConnectionState: ConnectionState.Connected } connected
+            ? voice.Destinations(connected).ToArray() : [];
+
+    internal async Task RunVoiceAsync(ulong guildId, ulong channelId,
+        Func<DiscordVoiceConnection, CancellationToken, Task> use, CancellationToken ct)
+    {
+        var current = client ?? throw new InvalidOperationException("The selected bot is offline.");
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct,
+            runCts?.Token ?? new CancellationToken(canceled: true));
+        await voice.RunAsync(current, guildId, channelId, use, lifetime.Token);
     }
 
     public async Task<IReadOnlyList<JsonObject>> ListGuildNavigationAsync(CancellationToken ct = default)
@@ -1925,9 +1949,11 @@ internal sealed class DiscordBotRuntime(
             .Where(channel => channel is not null)
             .Select(channel => channel!)
             .ToArray();
-        return DiscordGuildNavigationBuilder.Build(
+        var map = DiscordGuildNavigationBuilder.Build(
             guild.Id.ToString(), guild.Name, currentChannelId,
             categories, channels, capturedAt, broadcastRoleId);
+        map["guild"]!["iconUrl"] = guild.IconUrl;
+        return map;
     }
 
     /// <summary>
@@ -2127,7 +2153,7 @@ internal sealed class DiscordBotRuntime(
             commonsMembershipEvents = !commonsMemberIntentsDisallowed
                 && await HasReadyCommonsAsync(stoppingToken);
             var next = new DiscordSocketClient(CreateSocketConfig(
-                config.PresenceContextMode, commonsMembershipEvents));
+                config.PresenceContextMode, commonsMembershipEvents, voiceEnabled: true));
             next.Log += OnLogAsync;
             Func<Task> connectedHandler = () => OnConnectedAsync(next);
             Func<Exception, Task> disconnectedHandler =
@@ -2564,7 +2590,7 @@ internal sealed class DiscordBotRuntime(
     }
 
     internal static DiscordSocketConfig CreateSocketConfig(
-        string presenceContextMode, bool commonsMembershipEvents = false)
+        string presenceContextMode, bool commonsMembershipEvents = false, bool voiceEnabled = false)
     {
         var mode = DiscordPresenceContextModes.Normalize(presenceContextMode);
         var intents = GatewayIntents.Guilds
@@ -2574,6 +2600,8 @@ internal sealed class DiscordBotRuntime(
             | GatewayIntents.MessageContent;
         if (mode is DiscordPresenceContextModes.Active or DiscordPresenceContextModes.Roster)
             intents |= GatewayIntents.GuildPresences | GatewayIntents.GuildVoiceStates;
+        if (voiceEnabled)
+            intents |= GatewayIntents.GuildVoiceStates;
         if (mode == DiscordPresenceContextModes.Roster)
             intents |= GatewayIntents.GuildMembers;
         // Joins, leaves and kicks need Server Members Intent; bans need only the moderation intent.
@@ -2582,6 +2610,7 @@ internal sealed class DiscordBotRuntime(
         return new DiscordSocketConfig
         {
             GatewayIntents = intents,
+            EnableVoiceDaveEncryption = voiceEnabled ? true : null,
             AlwaysDownloadUsers = mode == DiscordPresenceContextModes.Roster,
             MessageCacheSize = 0,
             LogGatewayIntentWarnings = true,

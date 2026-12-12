@@ -308,6 +308,29 @@ public sealed class DiscordEndpointAuthorizationTests
             Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode);
     }
 
+    [Fact]
+    public void Voice_calls_require_the_operator_and_reject_agents_and_local_defaults()
+    {
+        var auth = new FakeAuthContext("owner-1", ["admin"]);
+        Assert.False(DiscordEndpoints.CanControlVoice(AgentSession(), auth));
+        Assert.False(DiscordEndpoints.CanControlVoice(new DefaultHttpContext(), auth));
+        var principal = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity(
+            [
+                new Claim("sub", "owner-1"), new Claim("token_use", "execution"),
+                new Claim("execution_identity", JsonSerializer.Serialize(new
+                {
+                    app = new { id = "nova" }, actor = new { kind = "app" },
+                    beneficiary = new { kind = "user", id = "owner-1" },
+                    context = new[] { new { kind = "browser", route = "/apps/nova/chat/1234" } }
+                }))
+            ], "Bearer"))
+        };
+        Assert.True(DiscordEndpoints.CanControlVoice(principal, auth));
+        Assert.False(DiscordEndpoints.CanControlVoice(principal, new FakeAuthContext("other", ["owner"])));
+    }
+
     private static HttpContext AgentSession(string appId = "nova")
         => new DefaultHttpContext
         {
