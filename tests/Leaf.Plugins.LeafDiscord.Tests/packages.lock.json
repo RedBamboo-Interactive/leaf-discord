@@ -31,8 +31,8 @@
       },
       "Discord.Net.Core": {
         "type": "Transitive",
-        "resolved": "3.20.1",
-        "contentHash": "fgWdbTlcd2ck05OoS03UBd/7kyrgHWATV9o2mvTwReqIB2CCcVPf5Qu8BpUpr3IgGYNHeVg+9J4KnK9DznYT4Q==",
+        "resolved": "3.20.2-nightly.20261111.899",
+        "contentHash": "fzibWS43EqqSsKE1asrHXwAEfJjqkiFhEoRuysMf+S3rLTRO9ICx+d2QNN74ys35TFyojPcJ7vRxCvj6/1WE8Q==",
         "dependencies": {
           "Newtonsoft.Json": "13.0.4",
           "System.Linq.AsyncEnumerable": "10.0.0"
@@ -40,31 +40,31 @@
       },
       "Discord.Net.Dave": {
         "type": "Transitive",
-        "resolved": "3.20.1",
-        "contentHash": "fsHIhE5dRHlihOsqwe3WNjgHiS9Xgh8XJWjsuJ/R1nfiSuGFYrEopF7EFMOpIs9z2aHaGKl8GurA8HP6RHoLWg=="
+        "resolved": "3.20.2-nightly.20261111.899",
+        "contentHash": "+594flhGhmrlG8fyVT79KQPygO8P6p8aawsSDo2MuOp4NdyKcnErW1JAN6NWl0RNdFVrM152XfmCPAp0K1cCyA=="
       },
       "Discord.Net.Rest": {
         "type": "Transitive",
-        "resolved": "3.20.1",
-        "contentHash": "vAmHwdpotchmz/rPicB2BrYoU2yWmMuFJhqDv/Ywi4nelIo/O7VYzzHD82iNGm3fYnD+2m+dCcZZGGgga3A7wQ==",
+        "resolved": "3.20.2-nightly.20261111.899",
+        "contentHash": "6i1Fjg9gNn7q6DiZVsay3H5O0Avm0eCVn9hE0HVOBVu0S+F3k265wUTLTmBK/S/BSpED5bRhAk7m5JXbM4IJCw==",
         "dependencies": {
-          "Discord.Net.Core": "3.20.1"
+          "Discord.Net.Core": "3.20.2-nightly.20261111.899"
         }
       },
       "Discord.Net.WebSocket": {
         "type": "Transitive",
-        "resolved": "3.20.1",
-        "contentHash": "/JwHnqfAFkEfZ8nO3dKpImGEFG+pYG9KzcGvNYuHYztMsA2r9+bdk0Y1OxncL53zaE3053wq0AtwlXe8+CDfgQ==",
+        "resolved": "3.20.2-nightly.20261111.899",
+        "contentHash": "0hU+iNHJnm0eS6Uyb+jZr3phXtLPWSpE9YR/FYxWLhf1hn3eW0AN+kN30oVmNKs7SQjplcTM/OOTkd8l8gV/bg==",
         "dependencies": {
-          "Discord.Net.Core": "3.20.1",
-          "Discord.Net.Dave": "3.20.1",
-          "Discord.Net.Rest": "3.20.1"
+          "Discord.Net.Core": "3.20.2-nightly.20261111.899",
+          "Discord.Net.Dave": "3.20.2-nightly.20261111.899",
+          "Discord.Net.Rest": "3.20.2-nightly.20261111.899"
         }
       },
       "libdave": {
         "type": "Transitive",
-        "resolved": "1.3.0",
-        "contentHash": "HO/+dwGxx0H1H+kv1qkcO5n+Hh0Tv86SE+toASAC7qTnSaqRp67P88kscJjKIDXfQcXTPVb7tyBrnR1Qp83ZIA=="
+        "resolved": "1.2.1.9",
+        "contentHash": "hLHn8gZUVfoA6OjaGyWBKDVmg2NDiS/X04Jyf3L04wAon41+YsB48yNN3HUFfk21SZNsIr4pk/QMivoZM86b1g=="
       },
       "libsodium": {
         "type": "Transitive",
@@ -156,10 +156,10 @@
       "leaf.plugins.leafdiscord": {
         "type": "Project",
         "dependencies": {
-          "Discord.Net.WebSocket": "[3.20.1, )",
+          "Discord.Net.WebSocket": "[3.20.2-nightly.20261111.899, 3.20.2-nightly.20261111.899]",
           "Leaf.Sdk": "[0.1.21, )",
           "OpusSharp.Natives": "[1.6.1.4, )",
-          "libdave": "[1.3.0, )",
+          "libdave": "[1.2.1.9, 1.2.1.9]",
           "libsodium": "[1.0.22, )"
         }
       },

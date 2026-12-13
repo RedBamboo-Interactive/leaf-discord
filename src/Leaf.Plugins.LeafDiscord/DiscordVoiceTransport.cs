@@ -87,7 +87,19 @@ internal sealed class DiscordVoiceTransport
                         throw new InvalidOperationException("Discord audio did not connect.");
                     var connection = new DiscordVoiceConnection(channel, audio);
                     connection.CheckRoom();
-                    await use(connection, lifetime.Token);
+                    // Discord.Net drops undecryptable packets before AudioInStream. Its log
+                    // event identifies a speaker, but not a guild. Never guess between calls.
+                    Task Observe(LogMessage message)
+                    {
+                        if (DiscordVoiceReceiveHealth.MissingKeySpeaker(message) is { } id
+                            && occupied.Count == 1 && channel.Guild.GetUser(id) is { IsBot: false } user
+                            && user.VoiceChannel?.Id == channelId)
+                            connection.Reception.MissingKey();
+                        return Task.CompletedTask;
+                    }
+                    client.Log += Observe;
+                    try { await use(connection, lifetime.Token); }
+                    finally { client.Log -= Observe; }
                 }
                 finally { audio.Disconnected -= Disconnected; }
             }
@@ -111,6 +123,7 @@ internal interface IDiscordVoiceConnection
 
 internal sealed class DiscordVoiceConnection(SocketVoiceChannel channel, IAudioClient audio) : IDiscordVoiceConnection
 {
+    internal DiscordVoiceReceiveHealth Reception { get; } = new();
     private readonly Dictionary<ulong, DiscordVoiceSpeaker> speakers = new();
     private readonly ConcurrentDictionary<string, ulong> accounts = new(StringComparer.Ordinal);
 
@@ -168,6 +181,7 @@ internal sealed class DiscordVoiceConnection(SocketVoiceChannel channel, IAudioC
             }
             var silent = paused();
             var streams = audio.GetStreams();
+            var decoded = false;
             foreach (var (id, stream) in streams)
             {
                 // Keep only a small jitter buffer. Always drain unknown users and bots.
@@ -176,9 +190,11 @@ internal sealed class DiscordVoiceConnection(SocketVoiceChannel channel, IAudioC
                 while (discard-- > 0 && stream.TryReadFrame(ct, out _)) { }
                 if (member == null || !stream.TryReadFrame(ct, out var frame) || frame.Missed
                     || frame.Payload is not { Length: DiscordVoicePcm.StereoBytes }) continue;
+                decoded = true;
                 active[id] = (member, tick);
                 yield return new(member, tick, now, DiscordVoicePcm.Downmix(frame.Payload));
             }
+            Reception.Check(now, silent || decoded);
             foreach (var (id, state) in active.ToArray())
             {
                 if (silent || tick - state.Last > 75) active.Remove(id);

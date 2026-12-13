@@ -39,10 +39,15 @@
     <!-- Use only the gateway transport. The Discord.Net umbrella also brings its
          Commands/Interactions stacks and a private DI abstractions runtime whose
          type identity conflicts with RedLeaf's shared ILeafPlugin contract. -->
-    <PackageReference Include="Discord.Net.WebSocket" Version="3.20.1" />
+    <!-- Discord.Net #3288 fixes MLS roster validation and native ID termination.
+         Keep WebSocket and its Dave binding together. Remove NuGet.Config when
+         moving to a stable release containing 2db165815cbb. -->
+    <PackageReference Include="Discord.Net.WebSocket" Version="[3.20.2-nightly.20261111.899]" />
     <!-- Voice runs inside the plugin load context, including on machines without
          system-wide codecs. Keep native artifacts under runtimes/<rid>/native. -->
-    <PackageReference Include="libdave" Version="1.3.0" />
+    <!-- The managed DAVE binding above passes the roster into ProcessWelcome and
+         ProcessProposals. libdave 1.3 changed both signatures. Upgrade as a pair. -->
+    <PackageReference Include="libdave" Version="[1.2.1.9]" />
     <PackageReference Include="OpusSharp.Natives" Version="1.6.1.4" />
     <PackageReference Include="libsodium" Version="1.0.22" />
   </ItemGroup>

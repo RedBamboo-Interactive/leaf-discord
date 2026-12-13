@@ -111,6 +111,11 @@ internal sealed class DiscordVoiceCalls(DiscordBotService bots, DiscordBotConfig
                     }, linked.Token);
                 }
                 catch (OperationCanceledException) { }
+                catch (DiscordVoiceDecryptionException)
+                {
+                    log.LogWarning("Discord voice call {Id} stopped after repeated audio key failures", call.Id);
+                    call.Error = "Discord connected, but Leaf couldn't decrypt incoming audio. Please rejoin the channel.";
+                }
                 catch (Exception ex)
                 {
                     log.LogWarning("Discord voice call {Id} ended with {ErrorType}", call.Id, ex.GetType().Name);

@@ -975,6 +975,22 @@ targets. Corrections pass through the ordinary Discord egress guard. Successful 
 deletions set delivery state to `edited` or `deleted` with an audit timestamp; repeated deletes
 return success without another Discord request.
 
+## Discord voice transport
+
+Leaf Voice uses the Agent's connected bot. A signed-in owner selects a voice channel
+in the existing call panel. Incoming audio is separated by Discord participant.
+A missing audio key can leave the gateway connected while the decoder gets no
+frames. Sustained failures from a human in the active room end the call with a
+decryption error. A pause, a short key transition or an empty room does not.
+
+Keep the managed and native dependencies together. The pinned Discord.Net build
+includes [the roster and ID fixes](https://github.com/discord-net/Discord.Net/pull/3288).
+Its native calls pass the recognized users directly to the welcome and proposal
+functions in libdave 1.2.1. The 1.3 API changes those signatures. Before updating
+either dependency, test a bot joining an occupied channel, encrypted audio in
+both directions, speaker attribution, and a clean leave. Native library loading
+alone does not establish that the clients can exchange keys.
+
 ## Development
 
 ```powershell

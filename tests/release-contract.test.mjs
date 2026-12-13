@@ -53,3 +53,15 @@ test("metadata records the builder-supplied commits where the signed record read
     ...Object.fromEntries(producer.redbamboo.inputs.map((item) => [item.id, redbamboo])),
   })
 })
+
+test("Discord voice pins compatible gateway, managed DAVE and native roster interfaces", () => {
+  // libdave 1.3 changed the native call signatures. Loading the DLL still succeeds.
+  const gateway = "3.20.2-nightly.20261111.899"
+  for (const path of ["src/Leaf.Plugins.LeafDiscord", "tests/Leaf.Plugins.LeafDiscord.Tests"]) {
+    const packages = readJson(path + "/packages.lock.json").dependencies["net9.0"]
+    for (const id of ["WebSocket", "Dave", "Core", "Rest"]) {
+      assert.equal(packages["Discord.Net." + id].resolved, gateway)
+    }
+    assert.equal(packages.libdave.resolved, "1.2.1.9")
+  }
+})
