@@ -161,6 +161,51 @@ public sealed class DiscordVoiceCallTests
         finally { call.Life.Dispose(); }
     }
 
+    [Theory(Timeout = 8000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Only_solo_speech_prepares_the_session_during_recognition(bool alone)
+    {
+        var call = NewCall();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var room = new TestRoom(_ => alone ? CancellationToken.None : null, () => { });
+        var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heard = 0;
+        var replies = 0;
+        Task Open(CancellationToken ct)
+        {
+            Assert.True(opened.TrySetResult());
+            return Task.CompletedTask;
+        }
+        async Task<RoomSpeechResult> Speech(string operation, byte[]? audio, string? text, CancellationToken ct)
+        {
+            if (operation == "speak") return new(null, [2, 0]);
+            if (++heard == 1)
+            {
+                if (alone) await opened.Task.WaitAsync(ct);
+                else Assert.False(opened.Task.IsCompleted);
+                return new("Hello", null);
+            }
+            if (!alone) Assert.False(opened.Task.IsCompleted);
+            return new("Hey Nova", null);
+        }
+        Task<string?> Answer(DiscordVoiceUtterance turn, ulong user, string text, CancellationToken ct)
+        {
+            Assert.True(opened.Task.IsCompletedSuccessfully);
+            Assert.True(turn.Final);
+            replies++;
+            return Task.FromResult(text == "Hello" ? null : "Hi");
+        }
+        try
+        {
+            await DiscordVoiceCalls.ProcessAsync(call, room, new("agent", "Nova", "nova", ""),
+                Answer, Speech, timeout.Token, open: Open);
+            Assert.Equal(alone ? 2 : 1, replies);
+            Assert.Equal(1, room.Played);
+        }
+        finally { call.Life.Dispose(); }
+    }
+
     private sealed class TestRoom(Func<string, CancellationToken?>? solo = null, Action? duringSpeech = null)
         : IDiscordVoiceConnection
     {

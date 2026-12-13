@@ -107,7 +107,8 @@ internal sealed class DiscordVoiceCalls(DiscordBotService bots, DiscordBotConfig
                     await bots.RunVoiceAsync(join.BotId, guild, channel, async (connection, token) =>
                     {
                         call.State = "connected";
-                        await ProcessAsync(call, connection, bot, session.AnswerAsync, speech.InvokeAsync, token, log);
+                        await ProcessAsync(call, connection, bot, session.AnswerAsync, speech.InvokeAsync,
+                            token, log, session.OpenAsync);
                     }, linked.Token);
                 }
                 catch (OperationCanceledException) { }
@@ -152,12 +153,13 @@ internal sealed class DiscordVoiceCalls(DiscordBotService bots, DiscordBotConfig
     internal static async Task ProcessAsync(Call call, IDiscordVoiceConnection connection, DiscordVoiceSpeaker bot,
         Func<DiscordVoiceUtterance, ulong, string, CancellationToken, Task<string?>> answer,
         Func<string, byte[]?, string?, CancellationToken, Task<RoomSpeechResult>> speech, CancellationToken ct,
-        ILogger<DiscordVoiceCalls>? logger = null)
+        ILogger<DiscordVoiceCalls>? logger = null, Func<CancellationToken, Task>? open = null)
     {
         using var life = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var queue = Channel.CreateBounded<DiscordVoiceUtterance>(new BoundedChannelOptions(12)
             { SingleReader = true, SingleWriter = true });
         var replies = Channel.CreateBounded<(DiscordVoiceUtterance Utterance, string Text)>(4);
+        var startConversation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var playbackGate = new object();
         CancellationTokenSource? playing = null;
         var lastSpeech = Environment.TickCount64;
@@ -196,6 +198,9 @@ internal sealed class DiscordVoiceCalls(DiscordBotService bots, DiscordBotConfig
             await foreach (var item in queue.Reader.ReadAllAsync(life.Token))
             {
                 if (call.Paused || item.Version != call.ListenVersion) continue;
+                // Overlap cold session setup with solo recognition. No text is sent
+                // until the final caption qualifies, and groups wait for an address.
+                if (item.Solo is { IsCancellationRequested: false }) startConversation.TrySetResult();
                 var result = await speech("listen", item.Audio, null, life.Token);
                 var text = result.Text?.Trim() ?? "";
                 if (!call.Heard(item, text)) continue;
@@ -207,12 +212,16 @@ internal sealed class DiscordVoiceCalls(DiscordBotService bots, DiscordBotConfig
                 if (!eligible) continue;
                 lock (playbackGate) playing?.Cancel();
                 // Only unnamed turns require the speaker to stay alone until playback ends.
-                if (item.Final) await replies.Writer.WriteAsync((named ? item with { Solo = null } : item, text), life.Token);
+                if (!item.Final) continue;
+                startConversation.TrySetResult();
+                await replies.Writer.WriteAsync((named ? item with { Solo = null } : item, text), life.Token);
             }
         }
 
         async Task ReplyAsync()
         {
+            await startConversation.Task.WaitAsync(life.Token);
+            if (open != null) await open(life.Token);
             await foreach (var (item, text) in replies.Reader.ReadAllAsync(life.Token))
             {
                 bool Stale() => call.Paused || item.Version != call.ListenVersion

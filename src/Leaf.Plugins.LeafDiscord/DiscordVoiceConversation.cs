@@ -31,13 +31,16 @@ internal sealed class DiscordVoiceConversation(DiscordConversationCoordinator co
 {
     private IExternalAgentConversationProvider? provider;
     private ExternalConversationHandle? handle;
-    private ExternalConversationCursor? cursor;
+    private readonly DiscordVoiceReplyReader replies = new();
     internal string? SessionId => handle?.SessionId;
+
+    internal async Task OpenAsync(CancellationToken ct)
+        => (provider, handle) = await coordinator.OpenVoiceAsync(config, room, callId, owner, ct);
 
     internal async Task<string?> AnswerAsync(DiscordVoiceUtterance turn, ulong account, string text, CancellationToken ct)
     {
         if (provider == null || handle == null)
-            (provider, handle) = await coordinator.OpenVoiceAsync(config, room, callId, owner, ct);
+            throw new InvalidOperationException("Discord voice conversation is not open.");
         var request = new ExternalConversationInput(turn.Id,
             new(account.ToString(), turn.Speaker.Name, turn.Speaker.Username), text, [],
             new JsonObject
@@ -50,9 +53,37 @@ internal sealed class DiscordVoiceConversation(DiscordConversationCoordinator co
         if (string.IsNullOrEmpty(admission.MessageUid)
             || admission.Disposition == ExternalConversationDispositions.RefusedSentinelUnavailable) return null;
 
+        var reply = await replies.WaitAsync(provider, handle, admission.MessageUid, ct);
+        if (reply == null) return null;
+        var context = new DiscordOutgoingContext(owner, config.AgentId, "discord-voice-" + callId,
+            "Everyone in the Discord server voice channel, including people who join later");
+        return await coordinator.ReviewVoiceAsync(context, reply, turn.Id, ct);
+    }
+}
+
+// A call has one ordered reply stream and retains its cursor across turns.
+internal sealed class DiscordVoiceReplyReader
+{
+    private ExternalConversationCursor? cursor;
+
+    internal async Task<string?> WaitAsync(IExternalAgentConversationProvider provider,
+        ExternalConversationHandle handle, string messageUid, CancellationToken ct)
+    {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromMinutes(2));
+        // The callback speeds up delivery. The transcript remains authoritative even if
+        // a callback comes early, comes from another session or never arrives.
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var subscription = provider.SubscribeSettled((notice, _) =>
+        {
+            if (notice.SessionId == handle.SessionId && notice.BindingId == handle.BindingId
+                && notice.Generation == handle.Generation && notice.ProviderId == handle.ProviderId)
+                settled.TrySetResult();
+            return Task.CompletedTask;
+        });
+        bool consumed = false;
         bool admitted = false;
+        bool completed = false;
         string? reply = null;
         while (true)
         {
@@ -63,22 +94,25 @@ internal sealed class DiscordVoiceConversation(DiscordConversationCoordinator co
             {
                 if (message.Role == "user")
                 {
-                    if (admitted && message.MessageUid != admission.MessageUid) return null;
-                    admitted = message.MessageUid == admission.MessageUid;
+                    if (admitted && message.MessageUid != messageUid) return null;
+                    admitted = message.MessageUid == messageUid;
                 }
-                if (admitted && message.Role == "assistant" && message.Kind == "text")
-                    reply = message.DeliveryContent ?? message.Content;
+                if (!admitted || message.Role != "assistant") continue;
+                if (message.Kind == "text") reply = message.DeliveryContent ?? message.Content;
+                if (message.Kind == "status" && message.Content == "completed") completed = true;
             }
             if (page.HasMore && (page.NextCursor == null || page.NextCursor == cursor))
                 throw new InvalidOperationException("Voice conversation did not advance.");
             cursor = page.NextCursor ?? cursor;
             if (page.HasMore) continue;
-            if (admitted && page.IsQuiescent) break;
-            await Task.Delay(650, deadline.Token);
+            // Idle is sampled separately from the transcript. The new user row can
+            // already be visible while Idle still describes the previous turn.
+            if (page.IsQuiescent && (completed || !string.IsNullOrWhiteSpace(reply))) break;
+            var poll = Task.Delay(650, deadline.Token);
+            if (consumed) await poll;
+            else consumed = await Task.WhenAny(settled.Task, poll) == settled.Task;
+            deadline.Token.ThrowIfCancellationRequested();
         }
-        if (string.IsNullOrWhiteSpace(reply) || DiscordControlMessages.IsNoReply(reply)) return null;
-        var context = new DiscordOutgoingContext(owner, config.AgentId, "discord-voice-" + callId,
-            "Everyone in the Discord server voice channel, including people who join later");
-        return await coordinator.ReviewVoiceAsync(context, reply, turn.Id, ct);
+        return string.IsNullOrWhiteSpace(reply) || DiscordControlMessages.IsNoReply(reply) ? null : reply;
     }
 }
