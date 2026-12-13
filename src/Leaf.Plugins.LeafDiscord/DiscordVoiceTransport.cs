@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Threading.Channels;
+using Leaf.Sdk.Services;
 using Discord;
 using Discord.Audio;
 using Discord.WebSocket;
@@ -12,8 +14,7 @@ namespace Leaf.Plugins.LeafDiscord;
 internal sealed record DiscordVoiceDestination(
     string GuildId, string Server, string? IconUrl, string ChannelId, string Channel, string? Unavailable);
 
-internal sealed record DiscordVoiceSpeaker(string Key, string Name, string Username, string AvatarUrl);
-internal sealed record DiscordVoiceInput(DiscordVoiceSpeaker Speaker, long Sequence, TimeSpan Time, short[] Samples);
+internal sealed record DiscordVoiceInput(VoiceRoomParticipant Speaker, short[] Samples);
 
 /// <summary>One instance per bot runtime. A Discord bot can occupy only one room per guild.</summary>
 internal sealed class DiscordVoiceTransport
@@ -65,11 +66,13 @@ internal sealed class DiscordVoiceTransport
         try
         {
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            using var audience = new DiscordVoiceAudience();
+            DiscordVoiceConnection? connection = null;
             Task Moved(SocketUser user, SocketVoiceState before, SocketVoiceState after)
             {
                 if (!user.IsBot && (before.VoiceChannel?.Id == channelId) != (after.VoiceChannel?.Id == channelId))
-                    audience.Changed();
+                {
+                    Volatile.Read(ref connection)?.RoomMemberChanged(user, after.VoiceChannel?.Id == channelId);
+                }
                 if (user.Id == client.CurrentUser.Id && before.VoiceChannel?.Id == channelId
                     && (after.VoiceChannel?.Id != channelId || after.IsMuted || after.IsDeafened))
                     lifetime.Cancel();
@@ -88,8 +91,9 @@ internal sealed class DiscordVoiceTransport
                     lifetime.Token.ThrowIfCancellationRequested();
                     if (audio.ConnectionState != ConnectionState.Connected)
                         throw new InvalidOperationException("Discord audio did not connect.");
-                    var connection = new DiscordVoiceConnection(channel, audio, audience);
-                    connection.CheckRoom();
+                    using var joined = new DiscordVoiceConnection(channel, audio, lifetime.Token);
+                    Volatile.Write(ref connection, joined);
+                    joined.CheckRoom();
                     // Discord.Net drops undecryptable packets before AudioInStream. Its log
                     // event identifies a speaker, but not a guild. Never guess between calls.
                     Task Observe(LogMessage message)
@@ -97,11 +101,11 @@ internal sealed class DiscordVoiceTransport
                         if (DiscordVoiceReceiveHealth.MissingKeySpeaker(message) is { } id
                             && occupied.Count == 1 && channel.Guild.GetUser(id) is { IsBot: false } user
                             && user.VoiceChannel?.Id == channelId)
-                            connection.Reception.MissingKey();
+                            joined.Reception.MissingKey();
                         return Task.CompletedTask;
                     }
                     client.Log += Observe;
-                    try { await use(connection, lifetime.Token); }
+                    try { await use(joined, lifetime.Token); }
                     finally { client.Log -= Observe; }
                 }
                 finally { audio.Disconnected -= Disconnected; }
@@ -117,46 +121,16 @@ internal sealed class DiscordVoiceTransport
     }
 }
 
-// A turn which began one-on-one stays eligible only while the same person is alone.
-// Even a brief join invalidates pending recognition, replies and playback.
-internal sealed class DiscordVoiceAudience : IDisposable
-{
-    private readonly object gate = new();
-    private CancellationTokenSource? solo;
-
-    internal CancellationToken? ForSpeaker(ulong speaker, Func<IEnumerable<ulong>> humans)
-    {
-        lock (gate)
-        {
-            if (!humans().SequenceEqual([speaker])) return null;
-            return (solo ??= new()).Token;
-        }
-    }
-
-    internal void Changed()
-    {
-        CancellationTokenSource? previous;
-        lock (gate) { previous = solo; solo = null; }
-        using (previous) previous?.Cancel();
-    }
-
-    public void Dispose() => Changed();
-}
-
-internal interface IDiscordVoiceConnection
-{
-    ulong Account(string speakerKey);
-    CancellationToken? SoloSpeaker(string speakerKey);
-    IAsyncEnumerable<DiscordVoiceInput> ReadAsync(Func<bool> paused, CancellationToken ct);
-    Task PlayAsync(IAsyncEnumerable<short[]> monoFrames, CancellationToken ct);
-}
-
 internal sealed class DiscordVoiceConnection(SocketVoiceChannel channel, IAudioClient audio,
-    DiscordVoiceAudience audience) : IDiscordVoiceConnection
+    CancellationToken roomLifetime) : IVoiceRoomConnection, IDisposable
 {
     internal DiscordVoiceReceiveHealth Reception { get; } = new();
-    private readonly Dictionary<ulong, DiscordVoiceSpeaker> speakers = new();
-    private readonly ConcurrentDictionary<string, ulong> accounts = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<ulong, VoiceRoomParticipant> speakers = new();
+    private readonly object roomGate = new();
+    private ChannelWriter<VoiceRoomInput>? roomInput;
+    private readonly SemaphoreSlim playbackGate = new(1);
+    private AudioOutStream? output;
+    private long nextPacket;
 
     internal void CheckRoom()
     {
@@ -170,37 +144,79 @@ internal sealed class DiscordVoiceConnection(SocketVoiceChannel channel, IAudioC
     internal static bool CanReceive(ulong id, ulong self, bool? bot, ulong? current, ulong expected)
         => id != self && bot is false && current == expected;
 
-    private DiscordVoiceSpeaker? Resolve(ulong id)
+    private VoiceRoomParticipant? Resolve(ulong id)
     {
         var member = channel.Guild.GetUser(id);
         if (member is null || !CanReceive(id, channel.Guild.CurrentUser.Id, member.IsBot, member.VoiceChannel?.Id, channel.Id))
             return null;
-        if (speakers.TryGetValue(id, out var existing)) return existing;
+        return Describe(member);
+    }
+
+    private VoiceRoomParticipant Describe(SocketGuildUser member) => speakers.GetOrAdd(member.Id, _ =>
+    {
         var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var duplicate = channel.ConnectedUsers.Any(other => other.Id != member.Id &&
             string.Equals(other.DisplayName, member.DisplayName, StringComparison.OrdinalIgnoreCase));
         var name = duplicate ? $"{member.DisplayName} (@{member.Username})" : member.DisplayName;
-        var speaker = new DiscordVoiceSpeaker(key, name, member.Username,
-            member.GetDisplayAvatarUrl(size: 64) ?? member.GetDefaultAvatarUrl());
-        speakers.Add(id, speaker);
-        accounts[key] = id;
-        return speaker;
+        return new(key, name, member.GetDisplayAvatarUrl(size: 64) ?? member.GetDefaultAvatarUrl());
+    });
+
+    internal void RoomMemberChanged(SocketUser user, bool joined)
+    {
+        lock (roomGate)
+        {
+            if (roomInput is null) return;
+            VoiceRoomInput? change = joined && channel.Guild.GetUser(user.Id) is { } member
+                ? new VoiceRoomInput.Joined(Describe(member))
+                : !joined && speakers.TryGetValue(user.Id, out var speaker)
+                    ? new VoiceRoomInput.Left(speaker.Id) : null;
+            if (change is not null && !roomInput.TryWrite(change))
+                roomInput.TryComplete(new InvalidOperationException("Discord room media is congested."));
+        }
     }
 
-    // Count members, including silent or muted listeners. Active audio streams are insufficient.
-    public CancellationToken? SoloSpeaker(string speakerKey) => audience.ForSpeaker(Account(speakerKey),
-        () => channel.ConnectedUsers.Where(user => !user.IsBot).Select(user => user.Id));
+    async IAsyncEnumerable<VoiceRoomInput> IVoiceRoomConnection.ReadAsync([EnumeratorCancellation] CancellationToken ct)
+    {
+        using var life = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var input = Channel.CreateBounded<VoiceRoomInput>(new BoundedChannelOptions(240) { SingleReader = true });
+        lock (roomGate)
+        {
+            if (roomInput is not null) throw new InvalidOperationException("Discord room media is already being read.");
+            input.Writer.TryWrite(new VoiceRoomInput.Roster(channel.ConnectedUsers.Where(member => !member.IsBot)
+                .Select(Describe).ToArray()));
+            roomInput = input.Writer;
+        }
 
-    // Account ids never travel with the PCM.
-    public ulong Account(string speakerKey) => accounts[speakerKey];
+        async Task CaptureAsync()
+        {
+            try
+            {
+                await foreach (var frame in ReadAudioAsync(life.Token))
+                    await input.Writer.WriteAsync(new VoiceRoomInput.Audio(frame.Speaker.Id, frame.Samples), life.Token);
+                input.Writer.TryComplete();
+            }
+            catch (Exception ex) { input.Writer.TryComplete(ex); }
+        }
+
+        var capture = CaptureAsync();
+        try
+        {
+            await foreach (var item in input.Reader.ReadAllAsync(ct)) yield return item;
+        }
+        finally
+        {
+            lock (roomGate) roomInput = null;
+            await life.CancelAsync();
+            await capture;
+        }
+    }
 
     // A DAVE rekey can replace AudioInStream without changing the member. Use the live
     // stream map on each tick, including streams created before ConnectAsync returned.
-    public async IAsyncEnumerable<DiscordVoiceInput> ReadAsync(
-        Func<bool> paused, [EnumeratorCancellation] CancellationToken ct)
+    private async IAsyncEnumerable<DiscordVoiceInput> ReadAudioAsync([EnumeratorCancellation] CancellationToken ct)
     {
         var clock = Stopwatch.StartNew();
-        var active = new Dictionary<ulong, (DiscordVoiceSpeaker Speaker, long Last)>();
+        var active = new Dictionary<ulong, (VoiceRoomParticipant Speaker, long Last)>();
         long tick = 0;
         var lastHuman = TimeSpan.Zero;
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
@@ -214,49 +230,105 @@ internal sealed class DiscordVoiceConnection(SocketVoiceChannel channel, IAudioC
                 if (channel.ConnectedUsers.Any(user => !user.IsBot)) lastHuman = now;
                 else if (now - lastHuman >= TimeSpan.FromSeconds(60)) yield break;
             }
-            var silent = paused();
             var streams = audio.GetStreams();
             var decoded = false;
             foreach (var (id, stream) in streams)
             {
                 // Keep only a small jitter buffer. Always drain unknown users and bots.
-                var member = silent ? null : Resolve(id);
+                var member = Resolve(id);
                 var discard = member == null ? stream.AvailableFrames : stream.AvailableFrames - 4;
                 while (discard-- > 0 && stream.TryReadFrame(ct, out _)) { }
                 if (member == null || !stream.TryReadFrame(ct, out var frame) || frame.Missed
                     || frame.Payload is not { Length: DiscordVoicePcm.StereoBytes }) continue;
                 decoded = true;
                 active[id] = (member, tick);
-                yield return new(member, tick, now, DiscordVoicePcm.Downmix(frame.Payload));
+                yield return new(member, DiscordVoicePcm.Downmix(frame.Payload));
             }
-            Reception.Check(now, silent || decoded);
+            Reception.Check(now, decoded);
             foreach (var (id, state) in active.ToArray())
             {
-                if (silent || tick - state.Last > 75) active.Remove(id);
+                if (tick - state.Last > 75 || Resolve(id) is null) active.Remove(id);
                 else if (state.Last != tick)
-                    yield return new(state.Speaker, tick, now, new short[320]);
+                    yield return new(state.Speaker, new short[320]);
             }
         }
     }
 
-    public async Task PlayAsync(IAsyncEnumerable<short[]> monoFrames, CancellationToken ct)
+    public async Task PlayAsync(IAsyncEnumerable<ReadOnlyMemory<short>> monoFrames, CancellationToken ct)
     {
-        CheckRoom();
-        using var output = audio.CreatePCMStream(AudioApplication.Voice, bufferMillis: 100);
-        await audio.SetSpeakingAsync(true);
+        await playbackGate.WaitAsync(ct);
+        var speaking = false;
+        var silence = new byte[DiscordVoicePcm.StereoBytes];
+        async Task FinishBurstAsync()
+        {
+            if (!speaking) return;
+            speaking = false;
+            if (roomLifetime.IsCancellationRequested || audio.ConnectionState != ConnectionState.Connected) return;
+            try
+            {
+                for (var i = 0; i < 5; i++) await SendPacketAsync(silence, roomLifetime);
+            }
+            finally
+            {
+                if (audio.ConnectionState == ConnectionState.Connected) await audio.SetSpeakingAsync(false);
+            }
+        }
         try
         {
+            CheckRoom();
+            // Keep the same Opus, RTP and encryption state for the entire audio connection.
+            output ??= audio.CreateDirectPCMStream(AudioApplication.Voice);
             var bytes = new byte[DiscordVoicePcm.StereoBytes];
-            await foreach (var frame in monoFrames.WithCancellation(ct))
+            await using var reader = monoFrames.GetAsyncEnumerator(ct);
+            while (true)
             {
-                ct.ThrowIfCancellationRequested();
-                CheckRoom();
-                DiscordVoicePcm.Stereo(frame, bytes);
-                await output.WriteAsync(bytes, 0, bytes.Length, ct);
+                var next = reader.MoveNextAsync();
+                if (speaking && !next.IsCompleted)
+                {
+                    var pending = next.AsTask();
+                    using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    var idle = Task.Delay(TimeSpan.FromMilliseconds(80), wait.Token);
+                    if (await Task.WhenAny(pending, idle) == idle) await FinishBurstAsync();
+                    else await wait.CancelAsync();
+                    next = new ValueTask<bool>(pending);
+                }
+                if (!await next) break;
+                if (!speaking)
+                {
+                    await audio.SetSpeakingAsync(true);
+                    speaking = true;
+                    await SendPacketAsync(silence, ct);
+                    await SendPacketAsync(silence, ct);
+                }
+                DiscordVoicePcm.Stereo(reader.Current.Span, bytes);
+                await SendPacketAsync(bytes, ct);
             }
-            await output.FlushAsync(ct);
         }
-        finally { await audio.SetSpeakingAsync(false); }
+        finally
+        {
+            try { await FinishBurstAsync(); }
+            finally { playbackGate.Release(); }
+        }
+    }
+
+    private async Task SendPacketAsync(byte[] packet, CancellationToken ct)
+    {
+        long period = Stopwatch.Frequency / 50;
+        long now = Stopwatch.GetTimestamp();
+        long deadline = nextPacket < now - period ? now : nextPacket;
+        var delay = Stopwatch.GetElapsedTime(now, deadline);
+        if (delay > TimeSpan.Zero) await Task.Delay(delay, ct);
+        ct.ThrowIfCancellationRequested();
+        CheckRoom();
+        nextPacket = deadline + period;
+        // Cancel between packets. Canceling within Discord.Net can leave an RTP header without its payload.
+        await output!.WriteAsync(packet, 0, packet.Length, CancellationToken.None);
+    }
+
+    public void Dispose()
+    {
+        output?.Dispose();
+        playbackGate.Dispose();
     }
 }
 
