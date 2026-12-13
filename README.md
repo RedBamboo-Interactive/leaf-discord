@@ -991,6 +991,12 @@ either dependency, test a bot joining an occupied channel, encrypted audio in
 both directions, speaker attribution, and a clean leave. Native library loading
 alone does not establish that the clients can exchange keys.
 
+Every build and publish verifies the SHA-256 hash of each selected native
+libdave file against the resolved NuGet package. A downgrade can put an older
+file in the package than the copy already in the output directory. If the
+hash check fails, close any process using that file, clean the affected
+output and rebuild before activating the plugin.
+
 ## Development
 
 ```powershell

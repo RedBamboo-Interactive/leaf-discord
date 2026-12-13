@@ -58,4 +58,32 @@
     <EmbeddedResource Include="..\..\plugin.json" LogicalName="plugin.json" />
   </ItemGroup>
 
+  <!-- libdave ships its native assets with PreserveNewest. A package downgrade
+       can otherwise keep a newer, ABI-incompatible binary in an existing bin.
+       Use the package's own RID selection and target paths, including publish. -->
+  <Target Name="SelectDiscordVoiceNatives" BeforeTargets="AssignTargetPaths"
+          Condition="'$(LibDaveRuntimeLinking)' == 'true'">
+    <ItemGroup>
+      <Content Condition="'%(Content.DefiningProjectName)' == 'libdave'">
+        <CopyToOutputDirectory>IfDifferent</CopyToOutputDirectory>
+        <CopyToPublishDirectory>Always</CopyToPublishDirectory>
+      </Content>
+    </ItemGroup>
+    <GetFileHash Files="@(Content->WithMetadataValue('DefiningProjectName', 'libdave'))" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="_DiscordVoiceNative" />
+    </GetFileHash>
+    <Error Condition="'@(_DiscordVoiceNative)' == ''" Text="The libdave package supplied no native files for this build." />
+  </Target>
+
+  <Target Name="VerifyDiscordVoiceBuild" AfterTargets="CopyFilesToOutputDirectory"
+          Condition="'@(_DiscordVoiceNative)' != ''">
+    <VerifyFileHash File="$(TargetDir)%(_DiscordVoiceNative.TargetPath)" Algorithm="SHA256"
+                    Hash="%(_DiscordVoiceNative.FileHash)" />
+  </Target>
+
+  <Target Name="VerifyDiscordVoicePublish" AfterTargets="Publish"
+          Condition="'@(_DiscordVoiceNative)' != ''">
+    <VerifyFileHash File="$(PublishDir)%(_DiscordVoiceNative.TargetPath)" Algorithm="SHA256"
+                    Hash="%(_DiscordVoiceNative.FileHash)" />
+  </Target>
 </Project>
