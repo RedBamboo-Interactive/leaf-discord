@@ -979,6 +979,10 @@ return success without another Discord request.
 
 Leaf Voice uses the Agent's connected bot. A signed-in owner selects a voice channel
 in the existing call panel. Incoming audio is separated by Discord participant.
+When there is only one human in the room, they can talk to the Agent normally.
+With multiple people, start with the Agent's name, optionally after a greeting
+such as "Hey Nova". Other speech appears in the transcript only. A change in
+room membership cancels pending one-on-one playback.
 A missing audio key can leave the gateway connected while the decoder gets no
 frames. Sustained failures from a human in the active room end the call with a
 decryption error. A pause, a short key transition or an empty room does not.

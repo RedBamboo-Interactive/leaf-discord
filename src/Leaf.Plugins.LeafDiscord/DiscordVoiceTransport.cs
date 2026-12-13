@@ -65,8 +65,11 @@ internal sealed class DiscordVoiceTransport
         try
         {
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var audience = new DiscordVoiceAudience();
             Task Moved(SocketUser user, SocketVoiceState before, SocketVoiceState after)
             {
+                if (!user.IsBot && (before.VoiceChannel?.Id == channelId) != (after.VoiceChannel?.Id == channelId))
+                    audience.Changed();
                 if (user.Id == client.CurrentUser.Id && before.VoiceChannel?.Id == channelId
                     && (after.VoiceChannel?.Id != channelId || after.IsMuted || after.IsDeafened))
                     lifetime.Cancel();
@@ -85,7 +88,7 @@ internal sealed class DiscordVoiceTransport
                     lifetime.Token.ThrowIfCancellationRequested();
                     if (audio.ConnectionState != ConnectionState.Connected)
                         throw new InvalidOperationException("Discord audio did not connect.");
-                    var connection = new DiscordVoiceConnection(channel, audio);
+                    var connection = new DiscordVoiceConnection(channel, audio, audience);
                     connection.CheckRoom();
                     // Discord.Net drops undecryptable packets before AudioInStream. Its log
                     // event identifies a speaker, but not a guild. Never guess between calls.
@@ -114,14 +117,42 @@ internal sealed class DiscordVoiceTransport
     }
 }
 
+// A turn which began one-on-one stays eligible only while the same person is alone.
+// Even a brief join invalidates pending recognition, replies and playback.
+internal sealed class DiscordVoiceAudience : IDisposable
+{
+    private readonly object gate = new();
+    private CancellationTokenSource? solo;
+
+    internal CancellationToken? ForSpeaker(ulong speaker, Func<IEnumerable<ulong>> humans)
+    {
+        lock (gate)
+        {
+            if (!humans().SequenceEqual([speaker])) return null;
+            return (solo ??= new()).Token;
+        }
+    }
+
+    internal void Changed()
+    {
+        CancellationTokenSource? previous;
+        lock (gate) { previous = solo; solo = null; }
+        using (previous) previous?.Cancel();
+    }
+
+    public void Dispose() => Changed();
+}
+
 internal interface IDiscordVoiceConnection
 {
     ulong Account(string speakerKey);
+    CancellationToken? SoloSpeaker(string speakerKey);
     IAsyncEnumerable<DiscordVoiceInput> ReadAsync(Func<bool> paused, CancellationToken ct);
     Task PlayAsync(IAsyncEnumerable<short[]> monoFrames, CancellationToken ct);
 }
 
-internal sealed class DiscordVoiceConnection(SocketVoiceChannel channel, IAudioClient audio) : IDiscordVoiceConnection
+internal sealed class DiscordVoiceConnection(SocketVoiceChannel channel, IAudioClient audio,
+    DiscordVoiceAudience audience) : IDiscordVoiceConnection
 {
     internal DiscordVoiceReceiveHealth Reception { get; } = new();
     private readonly Dictionary<ulong, DiscordVoiceSpeaker> speakers = new();
@@ -156,7 +187,11 @@ internal sealed class DiscordVoiceConnection(SocketVoiceChannel channel, IAudioC
         return speaker;
     }
 
-    // Account ids never travel with the PCM. Resolve only at the Discord conversation boundary.
+    // Count members, including silent or muted listeners. Active audio streams are insufficient.
+    public CancellationToken? SoloSpeaker(string speakerKey) => audience.ForSpeaker(Account(speakerKey),
+        () => channel.ConnectedUsers.Where(user => !user.IsBot).Select(user => user.Id));
+
+    // Account ids never travel with the PCM.
     public ulong Account(string speakerKey) => accounts[speakerKey];
 
     // A DAVE rekey can replace AudioInStream without changing the member. Use the live

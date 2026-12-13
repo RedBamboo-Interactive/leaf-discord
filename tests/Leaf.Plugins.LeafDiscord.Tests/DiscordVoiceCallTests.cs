@@ -101,15 +101,90 @@ public sealed class DiscordVoiceCallTests
         finally { call.Life.Dispose(); }
     }
 
-    private sealed class TestRoom : IDiscordVoiceConnection
+    [Theory(Timeout = 8000)]
+    [InlineData("solo", "Can you hear me?", true, true)]
+    [InlineData("solo", "  ", false, false)]
+    [InlineData("quiet listener", "Can you hear me?", false, false)]
+    [InlineData("join while talking", "Can you hear me?", false, false)]
+    [InlineData("leave while talking", "Can you hear me?", false, false)]
+    [InlineData("join during recognition", "Can you hear me?", false, false)]
+    [InlineData("join during reply", "Can you hear me?", true, false)]
+    [InlineData("join during synthesis", "Can you hear me?", true, false)]
+    [InlineData("join while talking", "Hey Nova, can you hear me?", true, true)]
+    public async Task One_on_one_turn_needs_no_name_only_while_alone(
+        string scenario, string words, bool shouldAsk, bool shouldPlay)
+    {
+        var call = NewCall();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        using var audience = new DiscordVoiceAudience();
+        var alone = scenario is not ("quiet listener" or "leave while talking");
+        void Change(string stage)
+        {
+            if (scenario != stage) return;
+            alone = !alone;
+            audience.Changed();
+        }
+        var room = new TestRoom(
+            key => audience.ForSpeaker(11, () => alone ? [11UL] : [11UL, 22UL]),
+            () => { Change("join while talking"); Change("leave while talking"); });
+        const string control = "Nova, next question.";
+        var asked = new List<string>();
+        var listens = 0;
+        Task<string?> Answer(DiscordVoiceUtterance item, ulong account, string recognized, CancellationToken ct)
+        {
+            Assert.Equal(11UL, account);
+            Assert.True(item.Final);
+            asked.Add(recognized);
+            if (recognized != control) Change("join during reply");
+            return Task.FromResult<string?>(recognized == control ? "Next." : "Yes.");
+        }
+        Task<RoomSpeechResult> Process(string op, byte[]? audio, string? text, CancellationToken ct)
+        {
+            if (op == "listen")
+            {
+                Change("join during recognition");
+                return Task.FromResult(new RoomSpeechResult(++listens == 1 ? words : control, null));
+            }
+            if (text == "Yes.") Change("join during synthesis");
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult(new RoomSpeechResult(null, new byte[] { (byte)(text == "Next." ? 2 : 1), 0 }));
+        }
+        try
+        {
+            await DiscordVoiceCalls.ProcessAsync(call, room, new("agent", "Nova", "nova", ""),
+                Answer, Process, timeout.Token);
+            Assert.Equal(shouldAsk ? new[] { words, control } : new[] { control }, asked);
+            var spoken = call.Poll(0).Events.Where(row => row.Role == "assistant" && row.Final).Select(row => row.Text);
+            Assert.Equal(shouldPlay ? new[] { "Yes.", "Next." } : new[] { "Next." }, spoken);
+            Assert.Equal(shouldPlay ? 2 : 1, room.Played);
+        }
+        finally { call.Life.Dispose(); }
+    }
+
+    private sealed class TestRoom(Func<string, CancellationToken?>? solo = null, Action? duringSpeech = null)
+        : IDiscordVoiceConnection
     {
         private readonly TaskCompletionSource done = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Played;
+        public CancellationToken? SoloSpeaker(string key) => solo?.Invoke(key);
         public ulong Account(string key) => key == "one" ? 11UL : 22UL;
 
         public async IAsyncEnumerable<DiscordVoiceInput> ReadAsync(Func<bool> paused,
             [EnumeratorCancellation] CancellationToken ct)
         {
+            if (duringSpeech != null)
+            {
+                // Finish with a named control turn so silence is tested without a timing guess.
+                for (int tick = 0; tick < 100; tick++)
+                {
+                    if (tick == 10) duringSpeech();
+                    short amplitude = (short)(tick % 50 < 20 ? 1000 : 0);
+                    yield return new(new("one", "Sam", "sam", ""), tick, TimeSpan.FromMilliseconds(20 * tick),
+                        Enumerable.Repeat(amplitude, 320).ToArray());
+                }
+                await done.Task.WaitAsync(ct);
+                yield break;
+            }
             for (int tick = 0; tick < 132; tick++)
                 foreach (var key in new[] { "one", "two" })
                 {
@@ -122,12 +197,14 @@ public sealed class DiscordVoiceCallTests
 
         public async Task PlayAsync(IAsyncEnumerable<short[]> frames, CancellationToken ct)
         {
+            short payload = 0;
             await foreach (var frame in frames.WithCancellation(ct))
             {
                 Assert.Equal(960, frame.Length);
+                payload = frame[0];
                 Played++;
             }
-            done.TrySetResult();
+            if (duringSpeech == null || payload == 2) done.TrySetResult();
         }
     }
 }

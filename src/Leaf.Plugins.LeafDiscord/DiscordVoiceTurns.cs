@@ -3,13 +3,15 @@ using System.Text.RegularExpressions;
 
 namespace Leaf.Plugins.LeafDiscord;
 
-internal sealed record DiscordVoiceUtterance(string Id, DiscordVoiceSpeaker Speaker, byte[] Audio, bool Final, int Version = 0);
+internal sealed record DiscordVoiceUtterance(string Id, DiscordVoiceSpeaker Speaker, byte[] Audio, bool Final,
+    int Version = 0, CancellationToken? Solo = null);
 
-internal sealed class DiscordVoiceTurns
+internal sealed class DiscordVoiceTurns(Func<string, CancellationToken?>? soloSpeaker = null)
 {
-    private sealed class Segment(string id)
+    private sealed class Segment(CancellationToken? solo)
     {
-        public readonly string Id = id;
+        public readonly string Id = Guid.NewGuid().ToString("N");
+        public readonly CancellationToken? Solo = solo;
         public readonly MemoryStream Audio = new();
         public int Voiced;
         public int Quiet;
@@ -39,7 +41,7 @@ internal sealed class DiscordVoiceTurns
         if (!segments.TryGetValue(key, out var part))
         {
             if (!voiced || segments.Count >= 12) return null;
-            segments[key] = part = new(Guid.NewGuid().ToString("N"));
+            segments[key] = part = new(soloSpeaker?.Invoke(key));
         }
         part.Audio.Write(MemoryMarshal.AsBytes(input.Samples.AsSpan()));
         part.Frames++;
@@ -48,6 +50,6 @@ internal sealed class DiscordVoiceTurns
         var final = part.Quiet >= 25 || part.Frames >= 1250;
         if (final) segments.Remove(key);
         if (part.Voiced < 12 || !final && part.Frames % 100 != 0) return null;
-        return new(part.Id, input.Speaker, part.Audio.ToArray(), final);
+        return new(part.Id, input.Speaker, part.Audio.ToArray(), final, Solo: part.Solo);
     }
 }

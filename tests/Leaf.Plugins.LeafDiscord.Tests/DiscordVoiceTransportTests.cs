@@ -31,6 +31,23 @@ public sealed class DiscordVoiceTransportTests
             DiscordVoiceTransport.Unavailable(connect, speak, vad, limit, count, move, busy) == null);
 
     [Fact]
+    public void Solo_requires_the_exact_member_and_a_brief_join_cancels_existing_playback()
+    {
+        using var room = new DiscordVoiceAudience();
+        Assert.Null(room.ForSpeaker(7, () => []));
+        Assert.Null(room.ForSpeaker(7, () => [8]));
+        Assert.Null(room.ForSpeaker(7, () => [7, 8]));
+        var solo = Assert.IsType<CancellationToken>(room.ForSpeaker(7, () => [7]));
+        using var playback = CancellationTokenSource.CreateLinkedTokenSource(solo);
+        Assert.False(playback.IsCancellationRequested);
+        room.Changed();
+        Assert.True(playback.IsCancellationRequested);
+        var later = Assert.IsType<CancellationToken>(room.ForSpeaker(7, () => [7]));
+        Assert.False(later.IsCancellationRequested);
+        Assert.NotEqual(solo, later);
+    }
+
+    [Fact]
     public void Receive_only_confirmed_humans_in_the_selected_room()
     {
         Assert.True(DiscordVoiceConnection.CanReceive(7, 9, false, 2, 2));

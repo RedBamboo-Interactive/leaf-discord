@@ -107,7 +107,7 @@ internal sealed class DiscordVoiceCalls(DiscordBotService bots, DiscordBotConfig
                     await bots.RunVoiceAsync(join.BotId, guild, channel, async (connection, token) =>
                     {
                         call.State = "connected";
-                        await ProcessAsync(call, connection, bot, session.AnswerAsync, speech.InvokeAsync, token);
+                        await ProcessAsync(call, connection, bot, session.AnswerAsync, speech.InvokeAsync, token, log);
                     }, linked.Token);
                 }
                 catch (OperationCanceledException) { }
@@ -151,7 +151,8 @@ internal sealed class DiscordVoiceCalls(DiscordBotService bots, DiscordBotConfig
 
     internal static async Task ProcessAsync(Call call, IDiscordVoiceConnection connection, DiscordVoiceSpeaker bot,
         Func<DiscordVoiceUtterance, ulong, string, CancellationToken, Task<string?>> answer,
-        Func<string, byte[]?, string?, CancellationToken, Task<RoomSpeechResult>> speech, CancellationToken ct)
+        Func<string, byte[]?, string?, CancellationToken, Task<RoomSpeechResult>> speech, CancellationToken ct,
+        ILogger<DiscordVoiceCalls>? logger = null)
     {
         using var life = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var queue = Channel.CreateBounded<DiscordVoiceUtterance>(new BoundedChannelOptions(12)
@@ -172,14 +173,14 @@ internal sealed class DiscordVoiceCalls(DiscordBotService bots, DiscordBotConfig
 
         async Task ReadAsync()
         {
-            var turns = new DiscordVoiceTurns();
+            var turns = new DiscordVoiceTurns(connection.SoloSpeaker);
             var version = call.ListenVersion;
             await foreach (var frame in connection.ReadAsync(() => call.Paused, life.Token))
             {
                 if (version != call.ListenVersion)
                 {
                     version = call.ListenVersion;
-                    turns = new DiscordVoiceTurns();
+                    turns = new DiscordVoiceTurns(connection.SoloSpeaker);
                 }
                 if (call.Paused) continue;
                 if (DiscordVoiceTurns.Voiced(frame.Samples))
@@ -198,9 +199,15 @@ internal sealed class DiscordVoiceCalls(DiscordBotService bots, DiscordBotConfig
                 var result = await speech("listen", item.Audio, null, life.Token);
                 var text = result.Text?.Trim() ?? "";
                 if (!call.Heard(item, text)) continue;
-                if (!DiscordVoiceTurns.Addressed(text, bot.Name)) continue;
+                var named = DiscordVoiceTurns.Addressed(text, bot.Name);
+                var eligible = text.Length > 0 && (named || item.Solo is { IsCancellationRequested: false });
+                if (item.Final)
+                    logger?.LogInformation("Discord voice call {Id} turn: {Decision}", call.Id,
+                        text.Length == 0 ? "empty" : named ? "addressed" : eligible ? "solo" : "caption only");
+                if (!eligible) continue;
                 lock (playbackGate) playing?.Cancel();
-                if (item.Final) await replies.Writer.WriteAsync((item, text), life.Token);
+                // Only unnamed turns require the speaker to stay alone until playback ends.
+                if (item.Final) await replies.Writer.WriteAsync((named ? item with { Solo = null } : item, text), life.Token);
             }
         }
 
@@ -208,19 +215,34 @@ internal sealed class DiscordVoiceCalls(DiscordBotService bots, DiscordBotConfig
         {
             await foreach (var (item, text) in replies.Reader.ReadAllAsync(life.Token))
             {
-                bool Stale() => call.Paused || item.Version != call.ListenVersion;
+                bool Stale() => call.Paused || item.Version != call.ListenVersion
+                    || item.Solo is { IsCancellationRequested: true };
                 if (Stale()) continue;
                 string? reply;
                 try { reply = await answer(item, connection.Account(item.Speaker.Key), text, life.Token); }
-                catch (DiscordSentinelRefusedException) { continue; }
-                if (reply == null || Stale()) continue;
-                using var playback = CancellationTokenSource.CreateLinkedTokenSource(life.Token);
+                catch (DiscordSentinelRefusedException)
+                {
+                    logger?.LogWarning("Discord voice call {Id} reply withheld by review", call.Id);
+                    continue;
+                }
+                if (Stale()) continue;
+                if (string.IsNullOrWhiteSpace(reply))
+                {
+                    logger?.LogInformation("Discord voice call {Id} has no speakable reply", call.Id);
+                    continue;
+                }
+                using var playback = CancellationTokenSource.CreateLinkedTokenSource(life.Token, item.Solo ?? default);
                 bool sent = false;
                 lock (playbackGate) playing = playback;
                 try
                 {
                     var output = await speech("speak", null, reply, playback.Token);
-                    if (output.Pcm is not { Length: > 0 } pcm || Stale()) continue;
+                    if (Stale()) continue;
+                    if (output.Pcm is not { Length: > 0 } pcm)
+                    {
+                        logger?.LogWarning("Discord voice call {Id} received empty playback audio", call.Id);
+                        continue;
+                    }
                     while (!Stale() && Environment.TickCount64 - Interlocked.Read(ref lastSpeech) < 350)
                         await Task.Delay(50, playback.Token);
                     if (Stale()) continue;
@@ -229,6 +251,7 @@ internal sealed class DiscordVoiceCalls(DiscordBotService bots, DiscordBotConfig
                         sent = !final;
                         call.Caption(item.Id, "assistant", bot, delta, final);
                     }), playback.Token);
+                    logger?.LogInformation("Discord voice call {Id} finished playback", call.Id);
                 }
                 catch (OperationCanceledException) when (playback.IsCancellationRequested && !life.IsCancellationRequested)
                 {

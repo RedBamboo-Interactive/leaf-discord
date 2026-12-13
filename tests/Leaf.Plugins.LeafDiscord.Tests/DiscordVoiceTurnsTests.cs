@@ -11,7 +11,7 @@ public sealed class DiscordVoiceTurnsTests
     [InlineData("Nova!", true)]
     [InlineData("NovaScotia", false)]
     [InlineData("J'ai parlé de Nova.", false)]
-    public void Only_a_direct_address_can_trigger_a_reply(string text, bool addressed)
+    public void Recognizes_direct_addresses_in_group_speech(string text, bool addressed)
         => Assert.Equal(addressed, DiscordVoiceTurns.Addressed(text, "Nova"));
 
     [Fact]
