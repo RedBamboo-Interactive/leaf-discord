@@ -173,7 +173,8 @@ export function checkDependencyCommits(supplied, checkouts) {
   ]) if (actual !== expected) fail(`The ${label} checkout is at ${actual}, but the builder supplied ${expected}.`)
 }
 
-export function buildMetadata(input, manifest, source) {
+export function buildMetadata(input, manifest, source, targetOs = input.targetPlatform.operatingSystem) {
+  if (targetOs !== "windows" && targetOs !== "linux") fail("Discord release output must target windows/x64 or linux/x64.")
   const compatibility = { kernelApi: manifest.kernelApi }
   addOptional(compatibility, "computeApi", manifest.computeApi)
   addOptional(compatibility, "productVersion", manifest.productVersion)
@@ -182,7 +183,7 @@ export function buildMetadata(input, manifest, source) {
     metadataType: "redleaf-extension-release-metadata",
     classification: input.classification,
     compatibility,
-    targetPlatform: input.targetPlatform,
+    targetPlatform: { ...input.targetPlatform, operatingSystem: targetOs },
     buildId: `source-${source.componentCommit}`,
     builtAt: source.builtAt,
     repository: { id: input.component.id, repositoryUrl: source.componentUrl, commit: source.componentCommit },
@@ -244,7 +245,7 @@ function args(values) {
     }
     parsed.set(values[index].slice(2), values[index + 1])
   }
-  return (name) => parsed.get(name) ?? fail(`--${name} is required.`)
+  return (name, fallback) => parsed.get(name) ?? fallback ?? fail(`--${name} is required.`)
 }
 
 function collect(get) {
@@ -299,7 +300,7 @@ function collect(get) {
     redleafCommit: supplied.redleaf,
     redbambooCommit: supplied.redbamboo,
     builtAt,
-  })
+  }, get("target-os", input.targetPlatform.operatingSystem))
   const locks = {
     "backend-nuget-lock": resolve(repository, "src/Leaf.Plugins.LeafDiscord/packages.lock.json"),
     "redbamboo-pnpm-lock": resolve(redbamboo, input.redbamboo.lockPath),
