@@ -256,6 +256,27 @@ public sealed class DiscordOwnerTurnDraftTests
     }
 
     [Fact]
+    public async Task A_draft_edit_does_not_send_a_revoked_attachment_to_the_reviewer()
+    {
+        var f = await Fixture.CreateAsync();
+        await using var host = await f.StartAsync();
+        using var response = await host.PostAsync(f.Input());
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var draft = Assert.Single(await f.Store.ListOpenAsync(f.Origin.Id, default));
+        Assert.Single(f.Sentinel.Requests);
+
+        f.Assets.Record = null;
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => host.Coordinator.EditPrivateOutreachAsync(
+            f.Binding, f.Origin, draft.MessageUid, "A private edit.", draft.Revision, default));
+
+        Assert.Single(f.Sentinel.Requests);
+        var retained = Assert.Single(await f.Store.ListOpenAsync(f.Origin.Id, default));
+        Assert.Equal(draft.Revision, retained.Revision);
+        Assert.Equal(draft.Prepared.DeliveryContent, retained.Prepared.DeliveryContent);
+        await f.AssertNoTargetChangesAsync();
+    }
+
+    [Fact]
     public async Task Changes_to_canonical_scope_during_review_do_not_leave_an_approval()
     {
         var f = await Fixture.CreateAsync();

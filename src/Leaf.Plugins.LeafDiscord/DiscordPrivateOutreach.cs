@@ -193,7 +193,6 @@ public sealed partial class DiscordConversationCoordinator
         var draft = original.Draft;
         CheckEditableOutreach(draft, expectedRevision);
         if (!draft.Matches(binding)) throw OutreachStale();
-        await ValidatePrivateTargetAsync(binding, ct);
 
         // The signed-in owner can revise the text. Keep the operation key, target,
         // original Agent request and attachment set so retries retain their meaning.
@@ -201,6 +200,7 @@ public sealed partial class DiscordConversationCoordinator
         var prepared = PreparePrivateOutreach(request);
         if (!draft.Prepared.OutputAssets.SequenceEqual(prepared.OutputAssets))
             throw new ArgumentException("An edit must keep the existing attachments.");
+        await ValidateOutreachEditTargetAsync(binding, origin, draft, prepared, ct);
         var revision = checked(draft.Revision + 1);
         // Review outside the delivery gate; a simultaneous owner decision wins.
         // A new editing attempt must never reuse a model result for different text.
@@ -217,13 +217,7 @@ public sealed partial class DiscordConversationCoordinator
             CheckEditableOutreach(current.Draft, expectedRevision);
             var target = await bindings.GetAsync(binding.EntityId, ct);
             if (target is null || !draft.Matches(target)) throw OutreachStale();
-            await ValidatePrivateTargetAsync(target, ct);
-            if (draft.OwnerTurn is { } proof)
-            {
-                await DiscordOwnerTurnPolicy.ValidateOriginAsync(origin, proof, botConfigurations.EntityStore, ct);
-                ValidateOwnerTurnBinding(target, draft.Generation);
-                await ValidateOwnerTurnTargetAsync(target, draft.Caller, prepared, readBytes: true, ct);
-            }
+            await ValidateOutreachEditTargetAsync(target, origin, draft, prepared, ct);
 
             var revised = current.Draft with
             {
@@ -240,6 +234,21 @@ public sealed partial class DiscordConversationCoordinator
         {
             gate.Release();
         }
+    }
+
+    private async Task ValidateOutreachEditTargetAsync(
+        DiscordBinding binding, LeafEntity origin, DiscordOutreachApproval draft,
+        DiscordPreparedOutreach prepared, CancellationToken ct)
+    {
+        if (draft.OwnerTurn is not { } proof)
+        {
+            await ValidatePrivateTargetAsync(binding, ct);
+            return;
+        }
+
+        await DiscordOwnerTurnPolicy.ValidateOriginAsync(origin, proof, botConfigurations.EntityStore, ct);
+        ValidateOwnerTurnBinding(binding, draft.Generation);
+        await ValidateOwnerTurnTargetAsync(binding, draft.Caller, prepared, readBytes: true, ct);
     }
 
     private static void CheckEditableOutreach(DiscordOutreachApproval draft, int revision)
