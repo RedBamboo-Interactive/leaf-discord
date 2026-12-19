@@ -66,7 +66,7 @@ public sealed class PluginPackagingContractTests
         Assert.Equal(JsonValueKind.Object, frontend.GetProperty("settings").ValueKind);
 
         var extensions = frontend.GetProperty("extensions").EnumerateArray().ToArray();
-        Assert.Equal(2, extensions.Length);
+        Assert.Equal(3, extensions.Length);
         var extension = extensions[0];
         Assert.Equal("discord", extension.GetProperty("id").GetString());
         Assert.Equal("nova", extension.GetProperty("target").GetString());
@@ -79,6 +79,9 @@ public sealed class PluginPackagingContractTests
         Assert.Equal("discord-outreach-approvals", extensions[1].GetProperty("id").GetString());
         Assert.Equal("nova", extensions[1].GetProperty("target").GetString());
         Assert.Equal("discussion-notices", extensions[1].GetProperty("slot").GetString());
+        Assert.Equal("discord-outreach-inline", extensions[2].GetProperty("id").GetString());
+        Assert.Equal("nova", extensions[2].GetProperty("target").GetString());
+        Assert.Equal("discussion-transcript-notices", extensions[2].GetProperty("slot").GetString());
         Assert.Contains("extensions: { discord: Page,", frontendSource, StringComparison.Ordinal);
         Assert.Contains("\"discord-outreach-approvals\": OutreachApprovalNotices", frontendSource, StringComparison.Ordinal);
         Assert.DoesNotContain("commands:", frontendSource, StringComparison.Ordinal);

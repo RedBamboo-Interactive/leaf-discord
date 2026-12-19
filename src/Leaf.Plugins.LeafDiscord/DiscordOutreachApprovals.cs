@@ -19,7 +19,10 @@ internal sealed record DiscordOutreachApproval(
     public string? DiscardedBy { get; init; }
     public DiscordOutreachReceipt? Receipt { get; init; }
     public DiscordOwnerTurnProof? OwnerTurn { get; init; }
-    public bool NeedsApproval => JsonRead.String(Review, "outcome") != "delivered";
+    public int Revision { get; init; }
+    public DateTimeOffset? EditedAt { get; init; }
+    public DiscordBindingMessageRequest? OriginalRequest { get; init; }
+    public bool NeedsApproval => Revision > 0 || JsonRead.String(Review, "outcome") != "delivered";
     public bool IsOpen => NeedsApproval && DiscardedAt is null && Receipt is null;
 
     public bool Matches(DiscordBinding binding)
@@ -90,20 +93,22 @@ public sealed class DiscordOutreachApprovalStore(IEntityStore entities, IDataPro
         throw new InvalidOperationException("The Discord outreach approval index is inconsistent.");
     }
 
-    internal async Task<IReadOnlyList<DiscordOutreachApproval>> ListOpenAsync(Guid originId, CancellationToken ct)
+    internal Task<IReadOnlyList<DiscordOutreachApproval>> ListOpenAsync(Guid originId, CancellationToken ct)
+        => ListReviewableAsync(originId, ct);
+
+    internal async Task<IReadOnlyList<DiscordOutreachApproval>> ListReviewableAsync(
+        Guid originId, CancellationToken ct, bool includeResolved = false)
     {
         var drafts = new List<DiscordOutreachApproval>();
         Guid? after = null;
+        var filter = new Dictionary<string, object?> { ["origin_entity_id"] = originId.ToString() };
+        if (!includeResolved) filter["open"] = true;
         while (true)
         {
             var rows = await entities.QueryAsync(new EntityQuery
             {
                 TypeSlug = TypeSlug,
-                DataEquals = new Dictionary<string, object?>
-                {
-                    ["origin_entity_id"] = originId.ToString(),
-                    ["open"] = true,
-                },
+                DataEquals = filter,
                 OrderById = true,
                 AfterId = after,
                 Limit = 100,
@@ -111,7 +116,7 @@ public sealed class DiscordOutreachApprovalStore(IEntityStore entities, IDataPro
             foreach (var row in rows)
             {
                 var draft = Read(row).Draft;
-                if (draft.OriginEntityId == originId && draft.IsOpen)
+                if (draft.OriginEntityId == originId && (includeResolved ? draft.NeedsApproval : draft.IsOpen))
                     drafts.Add(draft);
             }
             if (rows.Count < 100) return drafts.OrderBy(draft => draft.CreatedAt).ToArray();

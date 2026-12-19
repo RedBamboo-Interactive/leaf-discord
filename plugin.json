@@ -32,6 +32,13 @@
         "slot": "discussion-notices",
         "order": 2,
         "description": "Owner review of held Discord outreach from the current private discussion"
+      },
+      {
+        "id": "discord-outreach-inline",
+        "target": "nova",
+        "slot": "discussion-transcript-notices",
+        "order": 2,
+        "description": "Inline review of held Discord outreach and its delivery outcome"
       }
     ]
   },

@@ -1,6 +1,7 @@
 // Canonical RedLeaf chat application surface.
-import { useCallback, useEffect, useRef, useState } from "react"
-import { ChatPanel, ChatStatusLine, type MessageBlock } from "@redbamboo/chat"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { createPortal } from "react-dom"
+import { ChatApprovalFrame, ChatPanel, ChatStatusLine, type MessageBlock } from "@redbamboo/chat"
 import {
   Button,
   DropdownMenu,
@@ -168,13 +169,21 @@ class DiscordApiError extends Error {
   constructor(readonly status: number, message: string) { super(message) }
 }
 
+type OutreachStatus = "held" | "review_unavailable" | "approved" | "delivery_failed" | "delivered" | "discarded"
+
 type OutreachDraft = {
   bindingEntityId: string
   messageUid: string
-  channelId: string
   channelName: string
   channelKind: string
   guildName?: string
+  createdAt: string
+  statusAt?: string
+  originMessageUid?: string
+  originToolUseId?: string
+  revision?: number
+  status?: OutreachStatus
+  deliveryContent?: string
   deliveryChunks: string[]
   outputAssets: Array<{ assetId: string; description: string }>
   sentinel: DiscordOutboundStatus
@@ -183,29 +192,86 @@ type OutreachDraft = {
   releasePending: boolean
 }
 
+type OutreachPlacement = {
+  rows: readonly {
+    uid: string
+    role: "user" | "assistant"
+    timestamp: string
+    inputMessageUids?: readonly string[]
+  }[]
+  root: { readonly current: HTMLElement | null }
+}
+
+const OUTREACH_STATUS: Record<OutreachStatus, { icon: string; tone: string; label: string }> = {
+  held: { icon: "ph-shield-warning", tone: "text-amber-400", label: "Waiting for your approval" },
+  review_unavailable: { icon: "ph-shield-warning", tone: "text-amber-400", label: "Safety check unavailable" },
+  approved: { icon: "ph-paper-plane-tilt", tone: "text-amber-400", label: "Approved · waiting for Discord" },
+  delivery_failed: { icon: "ph-warning", tone: "text-amber-400", label: "Discord delivery failed" },
+  delivered: { icon: "ph-check", tone: "text-green-400", label: "Sent to Discord" },
+  discarded: { icon: "ph-prohibit", tone: "text-text-muted", label: "Draft discarded" },
+}
+
+function outreachStatus(draft: OutreachDraft): OutreachStatus {
+  return draft.status ?? (draft.releasePending ? "approved" : draft.sentinel.available === false ? "review_unavailable" : "held")
+}
+
+function outreachReason(sent: DiscordOutboundStatus): string {
+  if (sent.available === false) return "The safety check could not review this draft."
+  if (sent.outcome === "delivered") return "The edited draft passed the safety check and is ready for your decision."
+  const flags = sent.signals ?? []
+  if (flags.includes("credential") || flags.includes("image-credential")) return "The draft may contain a credential or secret."
+  if (flags.includes("personal-data") || flags.includes("image-personal-data")) return "The draft may expose personal information."
+  if (flags.includes("private-conversation") || flags.includes("private-memory")) return "The draft may include details from a private discussion or memory."
+  if (flags.includes("workspace-content")) return "The draft may include private workspace material."
+  if (flags.includes("image-private-screenshot")) return "An attachment may show private information."
+  return heldReplyReason(sent, "draft")
+}
+
+function outreachAnchor(draft: OutreachDraft, placement: OutreachPlacement): HTMLElement | null {
+  const { rows, root } = placement
+  if (!root.current) return null
+  const anchors = Array.from(root.current.querySelectorAll<HTMLElement>("[data-discussion-notice-anchor]"))
+  const toolUseId = draft.originToolUseId
+  if (toolUseId) {
+    const tool = anchors.find(node => node.dataset.discussionNoticeTools?.split(" ").includes(toolUseId))
+    if (tool) return tool
+  }
+  const originUid = draft.originMessageUid
+  const origin = originUid ? rows.findIndex(row => row.role === "user"
+    && [row.uid, ...(row.inputMessageUids ?? [])].includes(originUid)) : -1
+  const createdAt = Date.parse(draft.createdAt)
+  // Older drafts have no tool identity. Keep them in the corresponding turn
+  // when that turn is visible, including when the tool activity is collapsed.
+  const nearDraft = rows.findLastIndex((row, i) => i >= origin && Date.parse(row.timestamp) <= createdAt)
+  return nearDraft < 0 ? null : anchors.findLast(node => node.dataset.discussionNoticeAnchor?.split(" ").includes(String(nearDraft))) ?? null
+}
+
 function OutreachApprovalNotices({ context }: {
   context?: Readonly<Record<string, unknown>>
 }) {
   const discussionId = context?.discussionId
-  if (typeof discussionId !== "string" || !discussionId) return null
-  return <DiscussionOutreachApprovals key={discussionId} discussionId={discussionId} isStreaming={context?.isStreaming === true} />
+  if (typeof discussionId !== "string" || !discussionId || context?.inlineOutreach === true) return null
+  const placement = Array.isArray(context?.rows) && context?.root
+    ? { rows: context.rows as OutreachPlacement["rows"], root: context.root as OutreachPlacement["root"] } : undefined
+  return <DiscussionOutreachApprovals key={discussionId} discussionId={discussionId}
+    isStreaming={context?.isStreaming === true} placement={placement} />
 }
 
-function DiscussionOutreachApprovals({ discussionId, isStreaming }: {
+function DiscussionOutreachApprovals({ discussionId, isStreaming, placement }: {
   discussionId: string
   isStreaming: boolean
+  placement?: OutreachPlacement
 }) {
   const [items, setItems] = useState<OutreachDraft[]>([])
-  const [error, setError] = useState("")
   const [loadError, setLoadError] = useState("")
-  const [busy, setBusy] = useState<string | null>(null)
+  const [anchors, setAnchors] = useState<Record<string, HTMLElement | null>>({})
   const listRequest = useRef<AbortController | null>(null)
   const refresh = useCallback(async () => {
     listRequest.current?.abort()
     const controller = new AbortController()
     listRequest.current = controller
     try {
-      const response = await api<{ items: OutreachDraft[] }>(outreachApprovalsPath(discussionId), {
+      const response = await api<{ items: OutreachDraft[] }>(outreachApprovalsPath(discussionId) + "&includeResolved=true", {
         signal: controller.signal,
       })
       if (!controller.signal.aborted) {
@@ -218,7 +284,7 @@ function DiscussionOutreachApprovals({ discussionId, isStreaming }: {
         setItems([])
         setLoadError("")
       } else {
-        setLoadError("Could not load Discord outreach approvals.")
+        setLoadError("Could not load Discord drafts.")
       }
     }
   }, [discussionId])
@@ -226,79 +292,140 @@ function DiscussionOutreachApprovals({ discussionId, isStreaming }: {
   useEffect(() => {
     void refresh()
     return () => listRequest.current?.abort()
-  }, [refresh])
-
-  const wasStreaming = useRef(isStreaming)
-  useEffect(() => {
-    if (wasStreaming.current && !isStreaming) void refresh()
-    wasStreaming.current = isStreaming
   }, [isStreaming, refresh])
 
-  async function decide(draft: OutreachDraft, action: "release" | "discard") {
-    setBusy(draft.messageUid)
+  const waiting = items.some(item => !["delivered", "discarded", "delivery_failed"].includes(outreachStatus(item)))
+  useEffect(() => {
+    if (!isStreaming && !waiting) return
+    const tick = window.setInterval(() => {
+      if (!document.hidden) void refresh()
+    }, 4000)
+    return () => window.clearInterval(tick)
+  }, [isStreaming, waiting, refresh])
+
+  useLayoutEffect(() => {
+    if (!placement) return
+    const next = Object.fromEntries(items.map(draft => [draft.messageUid, outreachAnchor(draft, placement)]))
+    setAnchors(previous => Object.keys(previous).length === Object.keys(next).length
+      && Object.entries(next).every(([uid, element]) => previous[uid] === element) ? previous : next)
+  }, [items, placement])
+
+  return (
+    <>
+      {loadError && <p role="alert" className="text-xs text-text-muted">{loadError}</p>}
+      {items.map(draft => {
+        const card = <OutreachApprovalCard key={draft.messageUid} draft={draft} discussionId={discussionId} onChanged={refresh} />
+        const anchor = anchors[draft.messageUid]
+        return anchor?.isConnected ? createPortal(card, anchor, draft.messageUid) : card
+      })}
+    </>
+  )
+}
+
+function OutreachApprovalCard({ draft, discussionId, onChanged }: {
+  draft: OutreachDraft
+  discussionId: string
+  onChanged: () => Promise<void>
+}) {
+  const [editing, setEditing] = useState(false)
+  const [text, setText] = useState("")
+  const [editRevision, setEditRevision] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const revision = draft.revision ?? 0
+  const state = outreachStatus(draft)
+  const pending = state === "held" || state === "review_unavailable"
+  const settled = state === "delivered" || state === "discarded"
+  const destination = draft.channelKind === "dm"
+    ? draft.channelName : `${draft.guildName ? `${draft.guildName} / ` : ""}#${draft.channelName}`
+
+  async function decide(action: "release" | "discard" | "edit") {
+    setBusy(true)
     setError("")
     try {
-      const path = action === "release"
-        ? releaseHeldReplyPath(draft.bindingEntityId, draft.messageUid, discussionId)
-        : discardHeldOutreachPath(draft.bindingEntityId, draft.messageUid, discussionId)
-      await api(path, { method: "POST" })
-      setItems(current => current.filter(item => item.messageUid !== draft.messageUid))
+      if (action === "edit") {
+        const path = `/bindings/${encodeURIComponent(draft.bindingEntityId)}/messages/${encodeURIComponent(draft.messageUid)}/edit?discussionId=${encodeURIComponent(discussionId)}`
+        await api(path, { method: "POST", body: JSON.stringify({ content: text, expectedRevision: editRevision }) })
+        setEditing(false)
+      } else {
+        const path = action === "release"
+          ? releaseHeldReplyPath(draft.bindingEntityId, draft.messageUid, discussionId)
+          : discardHeldOutreachPath(draft.bindingEntityId, draft.messageUid, discussionId)
+        await api(path + `&expectedRevision=${revision}`, { method: "POST" })
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not update Discord outreach.")
+      setError(err instanceof Error ? err.message : "Could not update this Discord draft.")
     } finally {
-      await refresh()
-      setBusy(null)
+      await onChanged()
+      setBusy(false)
     }
   }
 
-  if (items.length === 0 && !error && !loadError) return null
   return (
-    <section aria-label="Discord outreach approvals" tabIndex={0}
-      className="max-h-[min(45dvh,26rem)] shrink-0 space-y-2 overflow-y-auto overscroll-contain">
-      {loadError && <div role="alert">{loadError}</div>}
-      {error && <div role="alert">{error}</div>}
-      {items.map(draft => {
-        const destination = draft.channelKind === "dm"
-          ? draft.channelName : `${draft.guildName ? `${draft.guildName} / ` : ""}#${draft.channelName}`
-        return (
-          <article key={draft.messageUid} aria-busy={busy === draft.messageUid}
-            className="rounded-md border px-3 py-2 text-xs text-text"
-            style={{ borderColor: "var(--color-accent-gold)" }}>
-            <div className="flex items-start gap-2 font-medium">
-              <i className="ph-bold ph-shield-warning mt-0.5" aria-hidden="true"
-                style={{ color: "var(--color-accent-gold)" }} />
-              <span>Discord outreach to {destination} <span className="font-normal text-text-muted">({draft.channelId})</span></span>
-            </div>
-            <p className="mt-1 text-text-muted">{heldReplyReason(draft.sentinel, "post")}</p>
-            {draft.deliveryChunks.map((chunk, index) => (
-              <p key={index} className="mt-2 whitespace-pre-wrap break-words">{chunk}</p>
-            ))}
+    <ChatApprovalFrame pending={pending} {...OUTREACH_STATUS[state]} role={pending ? "group" : "status"}
+      aria-label={`Discord draft for ${destination}`} data-slot="discord-outreach-approval" aria-busy={busy}>
+      <p className="mt-1 break-words text-text-primary">{draft.channelKind === "dm" ? "Discord DM to " : "Discord post in "}{destination}</p>
+      {pending && <p className="mt-1 text-text-muted">{outreachReason(draft.sentinel)}</p>}
+      {draft.statusAt && settled && <time className="mt-1 block text-text-muted" dateTime={draft.statusAt}>
+        {new Date(draft.statusAt).toLocaleString()}
+      </time>}
+      {editing ? (
+        <label className="mt-1 block text-text-muted">
+          Draft
+          <textarea className="mt-1 block w-full rounded border border-border bg-surface px-2 py-1.5 text-text-primary"
+            rows={4} value={text} maxLength={16000} onChange={event => setText(event.target.value)} />
+        </label>
+      ) : (
+        <details className="mt-1 text-text-muted" open={pending || undefined}>
+          <summary className="cursor-pointer">Draft</summary>
+          <div className="mt-1 max-h-48 overflow-auto rounded bg-overlay-6 px-2 py-1.5 text-text-primary">
+            {draft.deliveryChunks.map((chunk, index) => <p key={index} className="whitespace-pre-wrap break-words">{chunk}</p>)}
             {draft.outputAssets.length > 0 && (
               <ul aria-label="Discord attachments" className="mt-2 flex flex-wrap gap-2">
                 {draft.outputAssets.map((asset, index) => {
                   const preview = outreachAssetImagePath(asset.assetId)
                   return <li key={`${asset.assetId}-${index}`} className="max-w-40 break-words">
                     {preview && <img className="max-h-24 rounded object-contain" loading="lazy" src={preview} alt="" />}
-                    <span>{asset.description} <span className="text-text-muted">({asset.assetId})</span></span>
+                    <span>{asset.description || "Attachment"}</span>
                   </li>
                 })}
               </ul>
             )}
-            {!draft.canRelease && <p className="mt-2" role="status">The original Discord session is unavailable.</p>}
-            {draft.releasePending && draft.canRelease && <p className="mt-2" role="status">Release was approved. Retry to finish sending.</p>}
-            <div className="mt-2 flex flex-wrap gap-2">
-              <Button size="sm" variant="secondary" disabled={busy !== null || !draft.canRelease}
-                onClick={() => void decide(draft, "release")}>
-                <i className="ph-bold ph-paper-plane-tilt" aria-hidden="true" />
-                {draft.releasePending ? "Retry release" : "Release"}
-              </Button>
-              {draft.canDiscard && <Button size="sm" variant="ghost" disabled={busy !== null}
-                onClick={() => void decide(draft, "discard")}>Discard</Button>}
-            </div>
-          </article>
-        )
-      })}
-    </section>
+          </div>
+        </details>
+      )}
+      {pending && !draft.canRelease && <p className="mt-1 text-text-muted">The original Discord session is unavailable.</p>}
+      {!settled && (
+        <div className="mt-2.5 flex flex-wrap gap-1.5">
+          {editing ? (
+            <>
+              <Button size="sm" disabled={busy || !text.trim() || editRevision !== revision}
+                onClick={() => void decide("edit")}>Save and check</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => setEditing(false)}>Cancel</Button>
+            </>
+          ) : (
+            <>
+              {draft.canRelease && <Button size="sm" disabled={busy} onClick={() => void decide("release")}>
+                {state === "approved" || state === "delivery_failed" ? "Retry release" : "Release to Discord"}
+              </Button>}
+              {pending && draft.canRelease && draft.canDiscard && draft.revision !== undefined && (
+                <Button size="sm" variant="secondary" disabled={busy} onClick={() => {
+                  setText(draft.deliveryContent ?? draft.deliveryChunks.join("\n"))
+                  setEditRevision(revision)
+                  setEditing(true)
+                }}>Edit</Button>
+              )}
+              {draft.canDiscard && <Button size="sm" variant="outline" disabled={busy}
+                onClick={() => void decide("discard")}>Discard</Button>}
+            </>
+          )}
+        </div>
+      )}
+      {editing && editRevision !== revision && <p role="alert" className="mt-2 text-xs text-amber-300">
+        This draft changed. Cancel and reopen Edit to review the latest version.
+      </p>}
+      {error && <p role="alert" className="mt-2 text-xs text-red-400">{error}</p>}
+    </ChatApprovalFrame>
   )
 }
 
@@ -788,6 +915,6 @@ function AgentFilter({ agents, selectedId, onSelect }: {
 
 export const plugin: LeafAppPlugin = {
   id: "leaf-discord",
-  extensions: { discord: Page, "discord-outreach-approvals": OutreachApprovalNotices },
+  extensions: { discord: Page, "discord-outreach-approvals": OutreachApprovalNotices, "discord-outreach-inline": OutreachApprovalNotices },
   settingsPanel: { Component: DiscordSettingsPanel },
 }

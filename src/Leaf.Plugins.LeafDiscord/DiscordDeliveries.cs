@@ -602,22 +602,36 @@ public sealed class DiscordDeliveryStore(IEntityStore store)
                 first.OutboundReview!, first.State, first.ReleasedBy, first.ReleasedAt);
     }
 
-    private async Task<List<DiscordDelivery>> MessageRowsAsync(
+    private Task<List<DiscordDelivery>> MessageRowsAsync(
         DiscordBinding binding, string messageUid, CancellationToken ct)
+        => MessageRowsAsync(binding.BindingId, binding.Generation, messageUid, ct);
+
+    private async Task<List<DiscordDelivery>> MessageRowsAsync(
+        string bindingId, long generation, string messageUid, CancellationToken ct)
         => (await store.QueryAsync(new EntityQuery
         {
             TypeSlug = TypeSlug,
             DataEquals = new Dictionary<string, object?>
             {
                 ["direction"] = "outbound",
-                ["binding_id"] = binding.BindingId,
+                ["binding_id"] = bindingId,
                 ["message_uid"] = messageUid,
             },
             Limit = 100,
         }, ct)).Select(Map)
-            .Where(item => item.Generation == binding.Generation && item.Kind == MessageKind)
+            .Where(item => item.Generation == generation && item.Kind == MessageKind)
             .OrderBy(item => item.ChunkIndex)
             .ToList();
+
+    internal async Task<string> OutreachDeliveryStateAsync(DiscordOutreachApproval draft, CancellationToken ct)
+    {
+        var rows = await MessageRowsAsync(draft.BindingId, draft.Generation, draft.MessageUid, ct);
+        var chunkCount = Math.Max(1, DiscordMessageChunker.Split(draft.Prepared.DeliveryContent).Count);
+        if (rows.Count == chunkCount && rows.All(row => row.DiscordId is not null
+            && row.State is ("sent" or "edited" or "deleted")))
+            return "delivered";
+        return rows.Any(row => row.State is "failed" or "cancelled") ? "delivery_failed" : "approved";
+    }
 
     /// <summary>
     /// Releases one held reply: every chunk goes back to the outbox exactly as drafted (the payload

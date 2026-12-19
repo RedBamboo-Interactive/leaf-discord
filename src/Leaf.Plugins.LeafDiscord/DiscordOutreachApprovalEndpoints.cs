@@ -14,45 +14,52 @@ public static partial class DiscordEndpoints
     {
         MapOwnerTurnDraftEndpoint(group);
         group.MapGet("/outreach/approvals", async (
-            string discussionId, HttpContext http, IAuthContext auth,
-            DiscordOutreachApprovalStore approvals, DiscordBindingStore bindings, CancellationToken ct) =>
+            string discussionId, bool? includeResolved, HttpContext http, IAuthContext auth,
+            DiscordOutreachApprovalStore approvals, DiscordBindingStore bindings,
+            DiscordDeliveryStore deliveries, CancellationToken ct) =>
         {
             if (!CanApprovePrivateOutreach(http, auth)) return Forbidden("Sign in as the owner to review Discord outreach.");
             var origin = await approvals.FindOriginAsync(discussionId, ct);
             if (!CanManageOutreachOrigin(http, auth, origin)) return Results.NotFound();
             var items = new List<object>();
-            foreach (var draft in await approvals.ListOpenAsync(origin!.Id, ct))
+            foreach (var draft in await approvals.ListReviewableAsync(origin!.Id, ct, includeResolved == true))
             {
                 if (!DiscordConversationCoordinator.OwnsOutreach(origin, draft)) continue;
                 var binding = await bindings.GetAsync(draft.BindingEntityId, ct);
-                items.Add(new
-                {
-                    draft.BindingEntityId,
-                    draft.MessageUid,
-                    draft.ChannelId,
-                    draft.ChannelName,
-                    draft.ChannelKind,
-                    draft.GuildId,
-                    draft.GuildName,
-                    draft.Generation,
-                    draft.CreatedAt,
-                    draft.Prepared.Content,
-                    draft.Prepared.DeliveryContent,
-                    deliveryChunks = DiscordMessageChunker.Split(draft.Prepared.DeliveryContent),
-                    draft.Prepared.OutputAssets,
-                    sentinel = draft.Review,
-                    canRelease = binding is not null && draft.Matches(binding),
-                    canDiscard = draft.ReleasedAt is null,
-                    releasePending = draft.ReleasedAt is not null,
-                });
+                items.Add(await ProjectOutreachApprovalAsync(draft, binding, deliveries, ct));
             }
             return Results.Ok(new { items });
-        }).WithSummary("Lists open Discord outreach approvals for one active private Nova discussion. Human owner or administrator only.");
+        }).WithSummary("Lists Discord outreach approvals for one active private Nova discussion. Include resolved decisions with includeResolved=true. Human owner only.");
+
+        group.MapPost("/bindings/{id:guid}/messages/{messageUid}/edit", async (
+            Guid id, string messageUid, string discussionId, DiscordOutreachEdit input,
+            HttpContext http, IAuthContext auth, DiscordOutreachApprovalStore approvals,
+            DiscordBindingStore bindings, DiscordConversationCoordinator conversations,
+            DiscordDeliveryStore deliveries, CancellationToken ct) =>
+        {
+            if (!CanApprovePrivateOutreach(http, auth)) return Forbidden("Sign in as the owner to edit held Discord outreach.");
+            var origin = await approvals.FindOriginAsync(discussionId, ct);
+            if (!CanManageOutreachOrigin(http, auth, origin)) return Results.NotFound();
+            var binding = await bindings.GetAsync(id, ct);
+            if (binding is null) return Results.NotFound();
+            try
+            {
+                var draft = await conversations.EditPrivateOutreachAsync(binding, origin!, messageUid,
+                    input.Content, input.ExpectedRevision, ct);
+                return draft is null ? Results.NotFound()
+                    : Results.Ok(await ProjectOutreachApprovalAsync(draft, binding, deliveries, ct));
+            }
+            catch (Exception ex) when (IsOutreachEndpointFailure(ex))
+            {
+                return OutreachEndpointFailure(ex);
+            }
+        }).WithMetadata(new RequestSizeLimitAttribute(128 * 1024))
+            .WithSummary("Edits and rechecks one revision of a held outreach draft. It remains private until released by its owner.");
 
         group.MapPost("/bindings/{id:guid}/messages/{messageUid}/discard", async (
-            Guid id, string messageUid, string discussionId, HttpContext http, IAuthContext auth,
-            DiscordOutreachApprovalStore approvals, DiscordBindingStore bindings,
-            DiscordConversationCoordinator conversations, CancellationToken ct) =>
+            Guid id, string messageUid, string discussionId, int? expectedRevision,
+            HttpContext http, IAuthContext auth, DiscordOutreachApprovalStore approvals,
+            DiscordBindingStore bindings, DiscordConversationCoordinator conversations, CancellationToken ct) =>
         {
             if (!CanApprovePrivateOutreach(http, auth)) return Forbidden("Sign in as the owner to discard held Discord outreach.");
             var origin = await approvals.FindOriginAsync(discussionId, ct);
@@ -61,7 +68,8 @@ public static partial class DiscordEndpoints
             if (binding is null) return Results.NotFound();
             try
             {
-                var earlier = await conversations.DiscardPrivateOutreachAsync(binding, origin!, messageUid, auth.UserId!, ct);
+                var earlier = await conversations.DiscardPrivateOutreachAsync(
+                    binding, origin!, messageUid, auth.UserId!, ct, expectedRevision);
                 return earlier is null
                     ? Results.NotFound()
                     : Results.Ok(new { messageUid, discarded = true, alreadyDiscarded = earlier.Value });
@@ -70,7 +78,42 @@ public static partial class DiscordEndpoints
             {
                 return OutreachEndpointFailure(ex);
             }
-        }).WithSummary("Discards an open outreach draft from its originating private Nova discussion. Human owner or administrator only.");
+        }).WithSummary("Discards an open outreach draft from its originating private Nova discussion. Human owner only.");
+    }
+
+    private sealed record DiscordOutreachEdit(string Content, int ExpectedRevision);
+
+    private static async Task<object> ProjectOutreachApprovalAsync(
+        DiscordOutreachApproval draft, DiscordBinding? binding, DiscordDeliveryStore deliveries, CancellationToken ct)
+    {
+        var status = draft.DiscardedAt is not null ? "discarded"
+            : draft.ReleasedAt is not null ? await deliveries.OutreachDeliveryStateAsync(draft, ct)
+            : JsonRead.String(draft.Review, "outcome") == "withheld" ? "review_unavailable" : "held";
+        return new
+        {
+            draft.BindingEntityId,
+            draft.MessageUid,
+            draft.ChannelId,
+            draft.ChannelName,
+            draft.ChannelKind,
+            draft.GuildId,
+            draft.GuildName,
+            draft.Generation,
+            draft.CreatedAt,
+            draft.Revision,
+            draft.Prepared.Content,
+            draft.Prepared.DeliveryContent,
+            deliveryChunks = DiscordMessageChunker.Split(draft.Prepared.DeliveryContent),
+            draft.Prepared.OutputAssets,
+            originMessageUid = draft.OwnerTurn?.MessageUid,
+            originToolUseId = draft.OwnerTurn?.CallId,
+            sentinel = draft.Review,
+            status,
+            statusAt = status == "delivered" ? (DateTimeOffset?)null : draft.DiscardedAt ?? draft.ReleasedAt ?? draft.EditedAt ?? draft.CreatedAt,
+            canRelease = draft.IsOpen && binding is not null && draft.Matches(binding),
+            canDiscard = draft.IsOpen && draft.ReleasedAt is null,
+            releasePending = draft.ReleasedAt is not null && draft.Receipt is null,
+        };
     }
 
     internal static void MapOwnerTurnDraftEndpoint(RouteGroupBuilder group)

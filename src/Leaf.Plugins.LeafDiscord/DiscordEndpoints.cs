@@ -1564,6 +1564,7 @@ public static partial class DiscordEndpoints
             Guid id,
             string messageUid,
             string? discussionId,
+            int? expectedRevision,
             HttpContext http,
             IAuthContext auth,
             DiscordBindingStore bindings,
@@ -1587,7 +1588,7 @@ public static partial class DiscordEndpoints
                 try
                 {
                     result = await conversations.ReleasePrivateOutreachAsync(
-                        binding, origin!, messageUid, auth.UserId!, subscriptions, ct);
+                        binding, origin!, messageUid, auth.UserId!, subscriptions, ct, expectedRevision);
                 }
                 catch (Exception ex) when (IsOutreachEndpointFailure(ex))
                 {

@@ -1489,6 +1489,51 @@ public sealed class DiscordOutboundReviewTests
     }
 
     [Fact]
+    public async Task Editing_a_held_outreach_rechecks_and_cannot_send_until_the_new_revision_is_released()
+    {
+        var f = await PrivateOutreachFixture.CreateAsync(_ => Leak);
+        var original = new DiscordBindingMessageRequest("First draft.", "edit-key", DeliveryContent: "First draft.",
+            OutputAssets: [new("test.png", "illustration")]);
+        var held = await Assert.ThrowsAsync<DiscordSentinelRefusedException>(() => f.SubmitAsync(original));
+        var uid = Assert.IsType<string>(held.ApprovalMessageUid);
+        f.Restart(_ => Clean);
+
+        var edited = await f.Harness.Coordinator.EditPrivateOutreachAsync(
+            f.Binding, f.Origin, uid, "The revised draft.", 0, default);
+        Assert.NotNull(edited);
+        Assert.Equal(uid, edited.MessageUid);
+        Assert.Equal(1, edited.Revision);
+        Assert.True(edited.IsOpen);
+        Assert.Equal("delivered", JsonRead.String(edited.Review, "outcome"));
+        Assert.Single(f.Harness.Sentinel.Requests);
+        Assert.Single(edited.Prepared.OutputAssets);
+        Assert.Empty(f.Gateway.Messages);
+        Assert.Empty(await f.Harness.Deliveries.PendingOutboundAsync(f.Binding.BindingId));
+
+        var replay = await Assert.ThrowsAsync<DiscordSentinelRefusedException>(() => f.SubmitAsync(original));
+        Assert.Equal(uid, replay.ApprovalMessageUid);
+        Assert.Single(f.Harness.Sentinel.Requests);
+        await Assert.ThrowsAsync<DiscordOutreachConflictException>(() => f.ReleaseAsync(uid));
+        await Assert.ThrowsAsync<DiscordOutreachConflictException>(() => f.DiscardAsync(uid));
+        await Assert.ThrowsAsync<DiscordOutreachConflictException>(() =>
+            f.Harness.Coordinator.EditPrivateOutreachAsync(f.Binding, f.Origin, uid, "A stale edit.", 0, default));
+
+        var release = await f.Harness.Coordinator.ReleasePrivateOutreachAsync(
+            f.Binding, f.Origin, uid, "owner-1", f.Subscriptions, default, expectedRevision: 1);
+        Assert.Equal(DiscordReleaseOutcome.Released, release.Outcome);
+        Assert.Equal("The revised draft.", Assert.Single(f.Gateway.Messages).Content);
+        var pending = Assert.Single(await f.Harness.Deliveries.PendingOutboundAsync(f.Binding.BindingId));
+        Assert.Equal("The revised draft.", pending.Payload?["content"]?.GetValue<string>());
+        Assert.Equal("approved", await f.Harness.Deliveries.OutreachDeliveryStateAsync(edited, default));
+        await f.Harness.Deliveries.MarkSentAsync(pending, "123456789012345678");
+        Assert.Equal("delivered", await f.Harness.Deliveries.OutreachDeliveryStateAsync(edited, default));
+        Assert.Empty(await f.Store.ListOpenAsync(f.Origin.Id, default));
+        Assert.Equal(uid, Assert.Single(await f.Store.ListReviewableAsync(f.Origin.Id, default, includeResolved: true)).MessageUid);
+        Assert.Equal(uid, (await f.SubmitAsync(original)).MessageUid);
+        Assert.Equal(1, f.Gateway.Injections);
+    }
+
+    [Fact]
     public async Task Private_outreach_keeps_deterministic_holds_and_releases_only_the_sanitized_text()
     {
         var f = await PrivateOutreachFixture.CreateAsync(_ => Clean);

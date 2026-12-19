@@ -360,6 +360,7 @@ public sealed class DiscordOwnerTurnDraftTests
             builder.Services.AddSingleton(bindings);
             builder.Services.AddSingleton(configs);
             builder.Services.AddSingleton(Store);
+            builder.Services.AddSingleton(new DiscordDeliveryStore(Entities));
             builder.Services.AddSingleton(coordinator);
             builder.Services.AddHttpContextAccessor();
             builder.Services.AddScoped<IAuthContext, LabAuthContext>();

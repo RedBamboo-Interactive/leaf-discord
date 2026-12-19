@@ -48,7 +48,7 @@ public sealed partial class DiscordConversationCoordinator
             var draft = existing?.Draft;
             if (draft is not null && (draft.OwnerTurn is not null || draft.OriginEntityId != origin.Id
                 || draft.Caller != caller
-                || JsonSerializer.Serialize(draft.Request) != JsonSerializer.Serialize(request)))
+                || JsonSerializer.Serialize(draft.OriginalRequest ?? draft.Request) != JsonSerializer.Serialize(request)))
                 throw new DiscordOutreachConflictException("idempotency_key_conflict",
                     "This idempotency key already belongs to different Discord outreach.");
             if (draft?.DiscardedAt is not null)
@@ -96,7 +96,7 @@ public sealed partial class DiscordConversationCoordinator
 
     internal async Task<DiscordReleaseResult> ReleasePrivateOutreachAsync(
         DiscordBinding binding, LeafEntity origin, string messageUid, string releasedBy,
-        DiscordReplySubscriptionStore subscriptions, CancellationToken ct)
+        DiscordReplySubscriptionStore subscriptions, CancellationToken ct, int? expectedRevision = null)
     {
         var store = OutreachApprovals
             ?? throw new InvalidOperationException("Discord outreach approval storage is unavailable.");
@@ -110,6 +110,7 @@ public sealed partial class DiscordConversationCoordinator
             var draft = stored.Draft;
             if (draft.DiscardedAt is not null) throw OutreachDiscarded();
             if (!draft.NeedsApproval) return new(DiscordReleaseOutcome.NotFound);
+            CheckOutreachRevision(draft, expectedRevision);
             if (draft.Receipt is not null)
                 return new(DiscordReleaseOutcome.AlreadyReleased, draft.ReleasedBy, draft.ReleasedAt);
             var current = await bindings.GetAsync(binding.EntityId, ct);
@@ -145,7 +146,8 @@ public sealed partial class DiscordConversationCoordinator
     }
 
     internal async Task<bool?> DiscardPrivateOutreachAsync(
-        DiscordBinding binding, LeafEntity origin, string messageUid, string discardedBy, CancellationToken ct)
+        DiscordBinding binding, LeafEntity origin, string messageUid, string discardedBy, CancellationToken ct,
+        int? expectedRevision = null)
     {
         var store = OutreachApprovals
             ?? throw new InvalidOperationException("Discord outreach approval storage is unavailable.");
@@ -157,6 +159,7 @@ public sealed partial class DiscordConversationCoordinator
             if (stored is null || !await HasActiveOutreachOriginAsync(store, origin, stored.Draft, ct)
                 || !stored.Draft.NeedsApproval)
                 return null;
+            CheckOutreachRevision(stored.Draft, expectedRevision);
             if (stored.Draft.DiscardedAt is not null) return true;
             if (stored.Draft.ReleasedAt is not null)
                 throw new DiscordOutreachConflictException("discord_outreach_already_released",
@@ -172,6 +175,85 @@ public sealed partial class DiscordConversationCoordinator
         {
             gate.Release();
         }
+    }
+
+    internal async Task<DiscordOutreachApproval?> EditPrivateOutreachAsync(
+        DiscordBinding binding, LeafEntity origin, string messageUid, string content,
+        int expectedRevision, CancellationToken ct)
+    {
+        var store = OutreachApprovals
+            ?? throw new InvalidOperationException("Discord outreach approval storage is unavailable.");
+        if (string.IsNullOrWhiteSpace(content) || content.Length > 16000)
+            throw new ArgumentException("Enter draft text of 1 to 16,000 characters.");
+        var original = await store.FindAsync(binding.EntityId, messageUid, ct);
+        if (original is null || !await HasActiveOutreachOriginAsync(store, origin, original.Draft, ct)
+            || !original.Draft.NeedsApproval)
+            return null;
+
+        var draft = original.Draft;
+        CheckEditableOutreach(draft, expectedRevision);
+        if (!draft.Matches(binding)) throw OutreachStale();
+        await ValidatePrivateTargetAsync(binding, ct);
+
+        // The signed-in owner can revise the text. Keep the operation key, target,
+        // original Agent request and attachment set so retries retain their meaning.
+        var request = draft.Request with { Content = content, DeliveryContent = content };
+        var prepared = PreparePrivateOutreach(request);
+        if (!draft.Prepared.OutputAssets.SequenceEqual(prepared.OutputAssets))
+            throw new ArgumentException("An edit must keep the existing attachments.");
+        var revision = checked(draft.Revision + 1);
+        // Review outside the delivery gate; a simultaneous owner decision wins.
+        // A new editing attempt must never reuse a model result for different text.
+        var review = await ReviewPrivateOutreachAsync(binding, prepared,
+            $"edit:{messageUid}:{Guid.NewGuid():N}", ct);
+
+        var gate = gates.GetOrAdd(binding.BindingId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            var current = await store.FindAsync(binding.EntityId, messageUid, ct);
+            if (current is null || !await HasActiveOutreachOriginAsync(store, origin, current.Draft, ct))
+                return null;
+            CheckEditableOutreach(current.Draft, expectedRevision);
+            var target = await bindings.GetAsync(binding.EntityId, ct);
+            if (target is null || !draft.Matches(target)) throw OutreachStale();
+            await ValidatePrivateTargetAsync(target, ct);
+            if (draft.OwnerTurn is { } proof)
+            {
+                await DiscordOwnerTurnPolicy.ValidateOriginAsync(origin, proof, botConfigurations.EntityStore, ct);
+                ValidateOwnerTurnBinding(target, draft.Generation);
+                await ValidateOwnerTurnTargetAsync(target, draft.Caller, prepared, readBytes: true, ct);
+            }
+
+            var revised = current.Draft with
+            {
+                OriginalRequest = draft.OriginalRequest ?? draft.Request,
+                Request = request,
+                Prepared = prepared,
+                Review = review,
+                Revision = revision,
+                EditedAt = clock.GetUtcNow(),
+            };
+            return (await store.SaveAsync(revised, current, ct)).Draft;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static void CheckEditableOutreach(DiscordOutreachApproval draft, int revision)
+    {
+        CheckOutreachRevision(draft, revision);
+        if (!draft.IsOpen || draft.ReleasedAt is not null) throw new DiscordOutreachConflictException(
+            "discord_outreach_already_decided", "This Discord draft already has a decision.");
+    }
+
+    private static void CheckOutreachRevision(DiscordOutreachApproval draft, int? expectedRevision)
+    {
+        if ((expectedRevision ?? 0) != draft.Revision)
+            throw new DiscordOutreachConflictException("discord_outreach_revision_changed",
+                "This Discord draft changed. Review the latest version before deciding.");
     }
 
     internal static bool OwnsOutreach(LeafEntity origin, DiscordOutreachApproval draft)
