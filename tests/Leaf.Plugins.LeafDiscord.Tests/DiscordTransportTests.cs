@@ -514,6 +514,63 @@ public sealed class DiscordTransportTests
         Assert.Equal("/api/assets/quarantined.txt", result.ScopeToken);
     }
 
+    private const string Png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGPkOiHHwMDAxMDAwMDAAAALVgD0I4hqmwAAAABJRU5ErkJggg==";
+    private const string StillWebp = "UklGRjAAAABXRUJQVlA4TCMAAAAvD8ADEJkyRPQ/NhHR/wCRtk0t3L/gwdOJGMBJngCWOkD9BwA=";
+
+    [Theory]
+    [InlineData(Png, "image/webp", "screenshot.webp", "image/png", "screenshot.png")]
+    [InlineData(Png, null, "screenshot.webp", "image/png", "screenshot.png")]
+    [InlineData(StillWebp, "image/webp", "screenshot.webp", "image/webp", "screenshot.webp")]
+    [InlineData(StillWebp, "image/png", "screenshot.png", "image/webp", "screenshot.webp")]
+    public async Task Image_ingestion_keeps_the_original_bytes_and_uses_the_container_for_storage(
+        string fixture, string? declaredType, string filename, string actualType, string actualFilename)
+    {
+        var bytes = Convert.FromBase64String(fixture);
+        var response = Body(bytes);
+        response.Content.Headers.ContentType = new("image/webp");
+        var assets = new FakeAssets();
+        using var ingestor = new DiscordAttachmentIngestor(assets, new QueueHandler(response, Body(bytes)));
+        var config = Config(maxAttachmentBytes: 1024);
+        var attachment = new DiscordAttachmentSource("77", filename, declaredType, bytes.Length, CdnBase + filename);
+        var result = Assert.Single(await ingestor.IngestAsync(config, "5001", [attachment]));
+        var stableKey = assets.StableKey;
+
+        Assert.Equal(bytes, assets.Bytes);
+        Assert.Equal(actualType, assets.UploadMediaType);
+        Assert.Equal(actualFilename, assets.UploadFileName);
+        Assert.Equal(actualType, result.MediaType);
+        Assert.Equal(actualFilename, result.Name);
+        Assert.Equal("/api/assets/quarantined" + Path.GetExtension(actualFilename), result.ScopeToken);
+        Assert.Equal(bytes.Length, result.Size);
+        var expectedHash = Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+        Assert.Equal(expectedHash, result.Sha256);
+        Assert.Equal($"leaf-discord:{config.ApplicationId}:5001:77:{expectedHash}", stableKey);
+
+        var repeated = Assert.Single(await ingestor.IngestAsync(config, "5001",
+            [attachment with { ContentType = actualType }]));
+        Assert.Equal(result, repeated);
+        Assert.Equal(stableKey, assets.StableKey);
+    }
+
+    [Theory]
+    [InlineData("PGh0bWw+bm90IGFuIGltYWdlPC9odG1sPg==")]
+    [InlineData("UklGRgQAAABXRUJQ")]
+    public async Task An_invalid_image_claim_remains_visible_without_becoming_a_different_image(string fixture)
+    {
+        var bytes = Convert.FromBase64String(fixture);
+        var assets = new FakeAssets();
+        using var ingestor = new DiscordAttachmentIngestor(assets, new QueueHandler(Body(bytes)));
+        var result = Assert.Single(await ingestor.IngestAsync(Config(maxAttachmentBytes: 1024), "5001",
+            [Source("77", "screenshot.webp", bytes.Length, "image/webp")]));
+
+        Assert.Equal(bytes, assets.Bytes);
+        Assert.Equal("screenshot.webp", result.Name);
+        Assert.Equal("image/webp", result.MediaType);
+        Assert.Equal("image/webp", assets.UploadMediaType);
+        Assert.Equal("/api/assets/quarantined.webp", result.ScopeToken);
+    }
+
     [Fact]
     public async Task Attachment_declared_over_limit_is_rejected_before_download()
     {
@@ -665,6 +722,9 @@ public sealed class DiscordTransportTests
     private sealed class FakeAssets : IAssets
     {
         public byte[]? Bytes { get; private set; }
+        public string? UploadFileName { get; private set; }
+        public string? UploadMediaType { get; private set; }
+        public string? StableKey { get; private set; }
         public AssetFile? ReadFile { get; set; }
         public async Task<AssetRef> UploadAsync(Stream content, string fileName,
             string? contentType = null, CancellationToken ct = default)
@@ -672,11 +732,25 @@ public sealed class DiscordTransportTests
             using var buffer = new MemoryStream();
             await content.CopyToAsync(buffer, ct);
             Bytes = buffer.ToArray();
-            return new AssetRef("quarantined", "/api/assets/quarantined.txt");
+            UploadFileName = fileName;
+            UploadMediaType = contentType;
+            var extension = contentType switch
+            {
+                "image/png" => ".png",
+                "image/jpeg" => ".jpg",
+                "image/webp" => ".webp",
+                "image/gif" => ".gif",
+                _ => ".txt",
+            };
+            var assetId = "quarantined" + extension;
+            return new AssetRef(assetId, GetUrl(assetId));
         }
         public Task<AssetRef> UploadIdempotentAsync(Stream content, string stableKey,
             string fileName, string? contentType = null, CancellationToken ct = default)
-            => UploadAsync(content, fileName, contentType, ct);
+        {
+            StableKey = stableKey;
+            return UploadAsync(content, fileName, contentType, ct);
+        }
         public string GetUrl(string assetId) => $"/api/assets/{assetId}";
         public Task<AssetFile?> ReadAsync(string assetId, CancellationToken ct = default)
             => Task.FromResult(ReadFile);

@@ -125,13 +125,37 @@ public sealed class DiscordAttachmentIngestor : IDisposable
             var mediaType = attachment.ContentType
                 ?? response.Content.Headers.ContentType?.MediaType
                 ?? "application/octet-stream";
+            var fileName = attachment.Filename;
+            if (mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+            {
+                // Discord's label can disagree with the CDN bytes. Choose the Asset suffix from
+                // the container. Nova and Sentinel still validate and review the original bytes.
+                var (detectedType, extension) = DetectImageContainer(bytes);
+                if (detectedType is not null)
+                {
+                    mediaType = detectedType;
+                    fileName = Path.ChangeExtension(fileName, extension);
+                }
+            }
             var asset = await assets.UploadIdempotentAsync(upload,
                 $"leaf-discord:{config.ApplicationId}:{discordMessageId}:{attachment.Id}:{sha256}",
-                attachment.Filename, mediaType, ct);
+                fileName, mediaType, ct);
             ingested.Add(new ExternalConversationAttachment(
-                attachment.Id, attachment.Filename, mediaType, total, sha256, asset.Url));
+                attachment.Id, fileName, mediaType, total, sha256, asset.Url));
         }
         return new DiscordIngestResult(ingested, tooLarge);
+    }
+
+    private static (string? MediaType, string? Extension) DetectImageContainer(ReadOnlySpan<byte> bytes)
+    {
+        ReadOnlySpan<byte> pngSignature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        if (bytes.StartsWith(pngSignature)) return ("image/png", ".png");
+        if (bytes.Length >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff)
+            return ("image/jpeg", ".jpg");
+        if (bytes.Length >= 20 && bytes.StartsWith("RIFF"u8) && bytes[8..12].SequenceEqual("WEBP"u8))
+            return ("image/webp", ".webp");
+        if (bytes.StartsWith("GIF87a"u8) || bytes.StartsWith("GIF89a"u8)) return ("image/gif", ".gif");
+        return (null, null);
     }
 
     public void Dispose() => http.Dispose();
