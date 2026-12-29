@@ -472,9 +472,10 @@ public sealed partial class DiscordConversationCoordinator(
         string requestId,
         string content,
         string discordMessageId,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool ownerApproved = false)
         => SendProactiveCoreAsync(
-            binding, requestId, content, null, null, discordMessageId, null, [], null, ct);
+            binding, requestId, content, null, null, discordMessageId, null, [], null, ct, ownerApproved);
 
     public Task<(DiscordBinding Binding, string MessageUid)> RecordDeliveredProactiveAsync(
         DiscordBinding binding,
@@ -599,7 +600,8 @@ public sealed partial class DiscordConversationCoordinator(
         string? deliveryContent,
         IReadOnlyList<ExternalConversationOutputAsset>? outputAssets,
         DiscordOutreachProvenance? provenance,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool ownerApproved = false)
     {
         // A message delivered before its transcript copy existed was reviewed by its caller
         // before Discord saw it; everything queued here is reviewed now, outside the gate.
@@ -639,7 +641,7 @@ public sealed partial class DiscordConversationCoordinator(
                 throw new ArgumentException("This idempotency key belongs to private discussion outreach.");
 
             return await AdmitProactiveAsync(binding, requestId, prepared, review,
-                deliveredDiscordMessageId, provenance, null, ct);
+                deliveredDiscordMessageId, provenance, null, ct, ownerApproved);
         }
         finally
         {
@@ -650,7 +652,7 @@ public sealed partial class DiscordConversationCoordinator(
     private async Task<(DiscordBinding Binding, string MessageUid)> AdmitProactiveAsync(
         DiscordBinding binding, string requestId, DiscordPreparedOutreach prepared, JsonObject? review,
         string? deliveredDiscordMessageId, DiscordOutreachProvenance? provenance,
-        DiscordOutreachApproval? approval, CancellationToken ct)
+        DiscordOutreachApproval? approval, CancellationToken ct, bool ownerApproved = false)
     {
         var (_, handle, attached) = await EnsureConversationAsync(binding, ct);
         binding = attached;
@@ -672,9 +674,15 @@ public sealed partial class DiscordConversationCoordinator(
                 },
             }),
         };
-        using var response = approval?.ReleasedAt is null
-            ? await compute.SendAsync(inject, provenance: null, ct)
-            : await InjectReleasedOutreachAsync(binding, approval, inject, ct);
+        using var response = approval?.ReleasedAt is not null
+            ? await InjectReleasedOutreachAsync(binding, approval, inject, ct)
+            // The owner's own browser session carries no execution identity to inherit.
+            : await compute.SendAsync(inject, ownerApproved
+                ? await DiscordComputeProvenance.CreateAsync(
+                    botConfigurations.EntityStore, binding.AgentId, binding.OwnerId,
+                    [new ComputeContextReference("external-conversation", binding.BindingId),
+                     new ComputeContextReference("session", handle.SessionId)], messageUid, ct)
+                : null, ct);
         await EnsureInjectionAcceptedAsync(response, messageUid, ct);
 
         var message = new ExternalConversationMessage(

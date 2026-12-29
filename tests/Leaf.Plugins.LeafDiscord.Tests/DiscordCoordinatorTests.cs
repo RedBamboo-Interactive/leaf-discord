@@ -386,8 +386,10 @@ public sealed class DiscordCoordinatorTests
         Assert.Equal(result.MessageUid, queued.MessageUid);
     }
 
-    [Fact]
-    public async Task Already_delivered_forum_starter_is_recorded_without_being_queued_again()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Already_delivered_forum_starter_is_recorded_without_being_queued_again(bool ownerApproved)
     {
         var entities = new MemoryEntityStore();
         await SeedQualityMode(entities);
@@ -407,10 +409,13 @@ public sealed class DiscordCoordinatorTests
 
         var result = await coordinator.RecordDeliveredProactiveAsync(
             binding, "forum-create-1", "Opening this workstream.",
-            "323456789012345678");
+            "323456789012345678", ownerApproved: ownerApproved);
 
         Assert.NotNull(result.Binding.SessionId);
         Assert.Single(compute.Requests);
+        // The owner's browser session has no execution identity, so an approved post brings its own.
+        var identity = Assert.Single(compute.Identities);
+        Assert.Equal(ownerApproved ? "agent" : null, identity?.Actor.Kind);
         Assert.Empty(await deliveries.PendingOutboundAsync(binding.BindingId));
         var recorded = await deliveries.EnqueueOutboundAsync(
             result.Binding,
@@ -1380,6 +1385,7 @@ public sealed class DiscordCoordinatorTests
     {
         public bool InjectionAccepted { get; init; } = true;
         public List<(string Uri, string Body)> Requests { get; } = [];
+        public List<ComputeProvenance?> Identities { get; } = [];
         // The delivered-as-one-message marks (PUT .../delivery), kept apart from the injections above.
         public List<(string Method, string Uri, string Body, ComputeProvenance? Provenance)> DeliveryRequests { get; } = [];
         public HttpStatusCode DeliveryStatus { get; init; } = HttpStatusCode.OK;
@@ -1398,6 +1404,7 @@ public sealed class DiscordCoordinatorTests
                 OnDelivery?.Invoke();
                 return new HttpResponseMessage(DeliveryStatus) { Content = new StringContent(DeliveryBody) };
             }
+            Identities.Add(provenance);
             Requests.Add((
                 request.RequestUri?.ToString() ?? "",
                 request.Content is null ? "" : await request.Content.ReadAsStringAsync(ct)));

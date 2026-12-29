@@ -679,9 +679,9 @@ public static partial class DiscordEndpoints
                     result.ForumId,
                     result.PostId,
                     result.Title,
-                    bindingEntityId = result.Binding.EntityId,
-                    result.Binding.BindingId,
-                    result.Binding.SessionId,
+                    bindingEntityId = result.Binding?.EntityId,
+                    result.Binding?.BindingId,
+                    result.Binding?.SessionId,
                     result.MessageUid,
                 });
             }

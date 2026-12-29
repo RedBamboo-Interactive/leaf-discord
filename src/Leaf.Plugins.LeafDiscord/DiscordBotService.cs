@@ -70,9 +70,10 @@ public sealed record DiscordCommonsWebhookResult(
     string Kind,
     bool Reused);
 
+/// <param name="Binding">Null only when an approved post is on Discord but could not be added to the Agent's transcript.</param>
 public sealed record DiscordForumPostResult(
-    DiscordBinding Binding,
-    string MessageUid,
+    DiscordBinding? Binding,
+    string? MessageUid,
     string GuildId,
     string ForumId,
     string PostId,
@@ -1177,29 +1178,41 @@ internal sealed class DiscordBotRuntime(
                 options: new RequestOptions { CancelToken = ct },
                 allowedMentions: AllowedMentions.None);
 
-            var binding = await bindings.GetOrCreateAsync(new CreateDiscordBinding(
-                config.ApplicationId,
-                thread.Id.ToString(),
-                "thread",
-                guildId,
-                forumId,
-                config.AgentId,
-                ownerUserId,
-                config.AudienceProfile,
-                (await behaviors.ResolveAsync(
-                    config, "thread", guildId, thread.Id.ToString(), forumId,
-                    DiscordResponseModes.Direct, ct)).ResponseMode,
-                title,
-                forum.Guild.Name,
-                null,
-                config.SessionQualityMode), ct);
-            binding = await conversations.EnsureReadyAsync(binding, ct);
-            var recorded = await conversations.RecordDeliveredProactiveAsync(
-                binding, idempotencyKey, content, thread.Id.ToString(), ct);
-            await deliveries.MarkSentAsync(operation, thread.Id.ToString(), ct);
-            return new DiscordForumPostResult(
-                recorded.Binding, recorded.MessageUid, guildId, forumId,
-                thread.Id.ToString(), title);
+            var postId = thread.Id.ToString();
+            // The owner asked whether it was sent, and it is. What follows only informs the Agent.
+            if (approvedImages is not null) await deliveries.MarkSentAsync(operation, postId, ct);
+            try
+            {
+                var binding = await bindings.GetOrCreateAsync(new CreateDiscordBinding(
+                    config.ApplicationId,
+                    postId,
+                    "thread",
+                    guildId,
+                    forumId,
+                    config.AgentId,
+                    ownerUserId,
+                    config.AudienceProfile,
+                    (await behaviors.ResolveAsync(
+                        config, "thread", guildId, postId, forumId,
+                        DiscordResponseModes.Direct, ct)).ResponseMode,
+                    title,
+                    forum.Guild.Name,
+                    null,
+                    config.SessionQualityMode), ct);
+                binding = await conversations.EnsureReadyAsync(binding, ct);
+                var recorded = await conversations.RecordDeliveredProactiveAsync(
+                    binding, idempotencyKey, content, postId, ct, ownerApproved: approvedImages is not null);
+                if (approvedImages is null) await deliveries.MarkSentAsync(operation, postId, ct);
+                return new DiscordForumPostResult(
+                    recorded.Binding, recorded.MessageUid, guildId, forumId, postId, title);
+            }
+            catch (Exception ex) when (approvedImages is not null && ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex,
+                    "Approved Discord post {PostId} was sent but not added to the Agent's transcript: {Reason}",
+                    postId, ex.Message);
+                return new DiscordForumPostResult(null, null, guildId, forumId, postId, title);
+            }
         }
         finally
         {
