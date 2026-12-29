@@ -95,6 +95,7 @@ public sealed class LeafDiscordPlugin : ILeafPlugin
         services.AddSingleton<DiscordRestTransport>();
         services.AddSingleton<DiscordBotService>();
         services.AddSingleton<IVoiceRoomTransport, DiscordVoiceRoomProvider>();
+        services.AddSingleton<IAgentForumPosts, DiscordAgentForumPosts>();
         // Closes the gateway sessions while the host stops, before the container is disposed
         // (DiscordBotShutdown). It stops only a bot OnStartupAsync started.
         services.AddSingleton(sp => new DiscordBotShutdown(sp.GetService<ILogger<DiscordBotShutdown>>()));

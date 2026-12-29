@@ -511,7 +511,8 @@ public sealed class DiscordBotService(
         string content,
         string idempotencyKey,
         string ownerUserId,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<AgentForumImage>? approvedImages = null)
     {
         var config = await configurations.GetAsync(botId, ct)
             ?? throw new KeyNotFoundException("Discord bot configuration was not found.");
@@ -519,8 +520,13 @@ public sealed class DiscordBotService(
             ? current
             : throw new InvalidOperationException("Discord bot is not running.");
         return await runtime.CreateForumPostAsync(
-            guildId, forumId, title, content, idempotencyKey, ownerUserId, ct);
+            guildId, forumId, title, content, idempotencyKey, ownerUserId, ct, approvedImages);
     }
+
+    internal Task<AgentForum?> FindForumAsync(
+        Guid botId, string guildId, string forumName, CancellationToken ct = default)
+        => runtimes.TryGetValue(botId, out var runtime)
+            ? runtime.FindForumAsync(guildId, forumName, ct) : Task.FromResult<AgentForum?>(null);
 
     public async Task<DiscordOwnerDirectMessageResult> OpenOwnerDirectMessageAsync(
         Guid botId,
@@ -1068,6 +1074,29 @@ internal sealed class DiscordBotRuntime(
             missing);
     }
 
+    /// <summary>The named forum of a connected server, when this bot may open posts in it now.</summary>
+    internal async Task<AgentForum?> FindForumAsync(
+        string guildId, string forumName, CancellationToken ct = default)
+    {
+        if (client is not { ConnectionState: ConnectionState.Connected } current
+            || !ulong.TryParse(guildId, out var parsedGuildId)
+            || current.GetGuild(parsedGuildId) is not { } guild) return null;
+        foreach (var forum in guild.ForumChannels.Where(item =>
+            string.Equals(item.Name, forumName, StringComparison.OrdinalIgnoreCase)))
+        {
+            var forumId = forum.Id.ToString();
+            try { ResolveWritableForum(current, guildId, forumId); }
+            catch (UnauthorizedAccessException) { continue; }
+            if (!await IsNativeSuppressedAsync(guildId, forumId, ct))
+                return new(configId.ToString("D"), guildId, guild.Name, forumId, forum.Name);
+        }
+        return null;
+    }
+
+    /// <param name="approvedImages">
+    /// Not null when the owner saw exactly this post, with these images, and pressed Send
+    /// (<see cref="IAgentForumPosts"/>). It then goes out as they saw it, without a second review.
+    /// </param>
     public async Task<DiscordForumPostResult> CreateForumPostAsync(
         string guildId,
         string forumId,
@@ -1075,7 +1104,8 @@ internal sealed class DiscordBotRuntime(
         string content,
         string idempotencyKey,
         string ownerUserId,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<AgentForumImage>? approvedImages = null)
     {
         if (string.IsNullOrWhiteSpace(title) || title.Trim().Length > 100)
             throw new ArgumentException("Discord forum post title must contain 1 to 100 characters.");
@@ -1089,7 +1119,9 @@ internal sealed class DiscordBotRuntime(
         var guarded = conversations.PrepareOutreach(content.Trim(), null, []);
         var hiddenInPost = guarded.HiddenCharacters
             || !ReferenceEquals(DiscordEgressGuard.StripHiddenCharacters(title), title);
-        content = guarded.DeliveryContent;
+        if (approvedImages is not null && hiddenInPost)
+            throw new ArgumentException("An approved post cannot contain characters its owner could not see.");
+        content = approvedImages is null ? guarded.DeliveryContent : content.Trim();
         idempotencyKey = idempotencyKey.Trim();
         var activeClient = client;
         if (activeClient is null || activeClient.ConnectionState != ConnectionState.Connected)
@@ -1113,13 +1145,31 @@ internal sealed class DiscordBotRuntime(
             if (thread is null && operation.State == "sent")
                 throw new InvalidOperationException(
                     "The recorded Discord forum post is no longer visible to this bot.");
-            if (thread is null)
+            if (thread is null && approvedImages is null)
                 await conversations.ReviewOutgoingOrThrowAsync(
                     new DiscordOutgoingContext(ownerUserId, config.AgentId,
                         $"{config.ApplicationId}:{guildId}:{forumId}",
                         "a new post in a Discord server forum, readable by every member who can see it"),
                     $"{title}\n\n{content}", [], hiddenInPost,
                     $"forum:{config.ApplicationId}:{idempotencyKey}", ct);
+            if (thread is null && approvedImages is { Count: > 0 })
+            {
+                var files = ForumFiles(approvedImages);
+                try
+                {
+                    thread = await forum.CreatePostWithFilesAsync(
+                        title,
+                        files,
+                        forum.DefaultAutoArchiveDuration,
+                        text: content,
+                        options: new RequestOptions { CancelToken = ct },
+                        allowedMentions: AllowedMentions.None);
+                }
+                finally
+                {
+                    foreach (var file in files) file.Dispose();
+                }
+            }
             thread ??= await forum.CreatePostAsync(
                 title,
                 forum.DefaultAutoArchiveDuration,
@@ -1678,6 +1728,15 @@ internal sealed class DiscordBotRuntime(
             throw new UnauthorizedAccessException(
                 "The Discord bot cannot create and continue posts in that forum.");
         return forum;
+    }
+
+    internal static FileAttachment[] ForumFiles(IReadOnlyList<AgentForumImage> images)
+    {
+        var extensions = images.Select(image => TryAttachmentExtension(image.ContentType, out var extension)
+            ? extension : throw new ArgumentException($"{image.ContentType} cannot be attached.")).ToArray();
+        return images.Select((image, index) => new FileAttachment(
+            new MemoryStream(image.Bytes, writable: false),
+            $"image-{index + 1}.{extensions[index].TrimStart('.')}", image.Description)).ToArray();
     }
 
     private static async Task<IThreadChannel?> FindForumPostAsync(

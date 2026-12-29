@@ -718,6 +718,13 @@ attachments instead of sending private Asset Markdown as text:
 }
 ```
 
+### Forum posts another extension prepared
+
+`IAgentForumPosts` lets another extension open a forum post as an Agent's own bot, for a post its owner
+saw complete, pictures included, and sent themselves. Leaf Community uses it for bug reports. The bot must be
+enabled and belong to that owner. The post goes out as the owner saw it, without a second Sentinel review, and
+text with hidden characters is refused. There is no HTTP route for it.
+
 ### Owner approval for held private outreach
 
 When Sentinel holds a private Agent discussion's existing-binding message or its review is
