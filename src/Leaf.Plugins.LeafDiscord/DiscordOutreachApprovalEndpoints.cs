@@ -31,31 +31,6 @@ public static partial class DiscordEndpoints
             return Results.Ok(new { items });
         }).WithSummary("Lists Discord outreach approvals for one active private Nova discussion. Include resolved decisions with includeResolved=true. Human owner only.");
 
-        group.MapPost("/bindings/{id:guid}/messages/{messageUid}/edit", async (
-            Guid id, string messageUid, string discussionId, DiscordOutreachEdit input,
-            HttpContext http, IAuthContext auth, DiscordOutreachApprovalStore approvals,
-            DiscordBindingStore bindings, DiscordConversationCoordinator conversations,
-            DiscordDeliveryStore deliveries, CancellationToken ct) =>
-        {
-            if (!CanApprovePrivateOutreach(http, auth)) return Forbidden("Sign in as the owner to edit held Discord outreach.");
-            var origin = await approvals.FindOriginAsync(discussionId, ct);
-            if (!CanManageOutreachOrigin(http, auth, origin)) return Results.NotFound();
-            var binding = await bindings.GetAsync(id, ct);
-            if (binding is null) return Results.NotFound();
-            try
-            {
-                var draft = await conversations.EditPrivateOutreachAsync(binding, origin!, messageUid,
-                    input.Content, input.ExpectedRevision, ct);
-                return draft is null ? Results.NotFound()
-                    : Results.Ok(await ProjectOutreachApprovalAsync(draft, binding, deliveries, ct));
-            }
-            catch (Exception ex) when (IsOutreachEndpointFailure(ex))
-            {
-                return OutreachEndpointFailure(ex);
-            }
-        }).WithMetadata(new RequestSizeLimitAttribute(128 * 1024))
-            .WithSummary("Edits and rechecks one revision of a held outreach draft. It remains private until released by its owner.");
-
         group.MapPost("/bindings/{id:guid}/messages/{messageUid}/discard", async (
             Guid id, string messageUid, string discussionId, int? expectedRevision,
             HttpContext http, IAuthContext auth, DiscordOutreachApprovalStore approvals,
@@ -81,12 +56,11 @@ public static partial class DiscordEndpoints
         }).WithSummary("Discards an open outreach draft from its originating private Nova discussion. Human owner only.");
     }
 
-    private sealed record DiscordOutreachEdit(string Content, int ExpectedRevision);
-
     private static async Task<object> ProjectOutreachApprovalAsync(
         DiscordOutreachApproval draft, DiscordBinding? binding, DiscordDeliveryStore deliveries, CancellationToken ct)
     {
-        var status = draft.DiscardedAt is not null ? "discarded"
+        var status = draft.ReplacedBy is not null ? "replaced"
+            : draft.DiscardedAt is not null ? "discarded"
             : draft.ReleasedAt is not null ? await deliveries.OutreachDeliveryStateAsync(draft, ct)
             : JsonRead.String(draft.Review, "outcome") == "withheld" ? "review_unavailable" : "held";
         return new

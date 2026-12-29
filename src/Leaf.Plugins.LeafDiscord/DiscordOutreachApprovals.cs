@@ -17,12 +17,17 @@ internal sealed record DiscordOutreachApproval(
     public DateTimeOffset? ReleasedAt { get; init; }
     public DateTimeOffset? DiscardedAt { get; init; }
     public string? DiscardedBy { get; init; }
+    /// <summary>The newer version that closed this draft. Set together with <see cref="DiscardedAt"/>.</summary>
+    public string? ReplacedBy { get; init; }
     public DiscordOutreachReceipt? Receipt { get; init; }
     public DiscordOwnerTurnProof? OwnerTurn { get; init; }
     public int Revision { get; init; }
     public DateTimeOffset? EditedAt { get; init; }
     public DiscordBindingMessageRequest? OriginalRequest { get; init; }
-    public bool NeedsApproval => Revision > 0 || JsonRead.String(Review, "outcome") != "delivered";
+    // A new version answers a person's change request, so that person decides it whatever the verdict.
+    // Revision counts edits made before replacements existed.
+    public bool NeedsApproval => Revision > 0 || Request.ReplacesMessageUid is not null
+        || JsonRead.String(Review, "outcome") != "delivered";
     public bool IsOpen => NeedsApproval && DiscardedAt is null && Receipt is null;
 
     public bool Matches(DiscordBinding binding)

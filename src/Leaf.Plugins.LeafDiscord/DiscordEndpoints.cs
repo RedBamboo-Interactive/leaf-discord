@@ -22,7 +22,8 @@ public sealed record DiscordBindingMessageRequest(
     bool NotifyReplies = true,
     bool? LeadConversation = null,
     int? LeadForMinutes = null,
-    bool Announcement = false);
+    bool Announcement = false,
+    string? ReplacesMessageUid = null);
 
 /// <summary>Claims or renews a conversation lead without sending anything.</summary>
 public sealed record DiscordConversationLeadRequest(int? LeadForMinutes = null);
@@ -1797,7 +1798,7 @@ public static partial class DiscordEndpoints
                     await leads.RevertClaimAsync(binding, previousLead, CancellationToken.None);
             }
         })
-            .WithSummary("Sends a message from the Agent into an existing Discord binding (content and idempotencyKey required), optionally taking the conversation lead. A signed private discussion is subscribed to Discord reply notices for the binding for 48 hours, renewed on each send; notifyReplies:false sends without subscribing, and DELETE /bindings/{id}/subscription ends it. Requires a signed private Agent discussion or binding-authorized automation, and an enabled binding with a session. This is the right way to post into a bound channel.");
+            .WithSummary("Sends a message from the Agent into an existing Discord binding (content and idempotencyKey required), optionally taking the conversation lead. A signed private discussion is subscribed to Discord reply notices for the binding for 48 hours, renewed on each send; notifyReplies:false sends without subscribing, and DELETE /bindings/{id}/subscription ends it. Requires a signed private Agent discussion or binding-authorized automation, and an enabled binding with a session. This is the right way to post into a bound channel. When the person asks for a change to a draft that still waits for them, send the new version with a new idempotencyKey and replacesMessageUid set to that draft's messageUid: the old draft closes and can no longer be sent, and the new one waits for the person whatever the Sentinel says.");
 
         group.MapPost("/bindings/{id:guid}/messages/{messageUid}/edit", async (
             Guid id,

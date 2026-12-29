@@ -1,7 +1,7 @@
 // Canonical RedLeaf chat application surface.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { ChatApprovalFrame, ChatPanel, ChatStatusLine, type MessageBlock } from "@redbamboo/chat"
+import { ApprovalCard, ChatPanel, ChatStatusLine, type ApprovalCardOutcome, type MessageBlock } from "@redbamboo/chat"
 import {
   Button,
   DropdownMenu,
@@ -43,53 +43,26 @@ import {
   type DiscordOutboundStatus,
 } from "./discord-held-reply"
 
-/** A reply the Sentinel kept off Discord: its text is the message above; the owner may send it. */
+/** A reply the Sentinel kept off Discord: its text is the message right above; the owner may send it. */
 function HeldReplyNotice({ status, busy, onRelease }: {
   status: DiscordOutboundStatus
   busy: boolean
   onRelease: () => void
 }) {
-  const [confirming, setConfirming] = useState(false)
-  if (status.released) {
-    const at = status.released.at ? new Date(status.released.at) : null
-    const when = at && !Number.isNaN(at.getTime()) ? ` on ${at.toLocaleString()}` : ""
-    return (
-      <div role="status" aria-label="Held reply released" className="mt-1">
-        <ChatStatusLine
-          color="var(--color-text-muted)"
-          icon="ph-bold ph-paper-plane-tilt"
-          label={`You released this reply to Discord${when}.`}
-        />
-      </div>
-    )
-  }
-  if (!status.held) return null
+  if (!status.released && !status.held) return null
+  const at = status.released?.at ? new Date(status.released.at) : null
+  const when = at && !Number.isNaN(at.getTime()) ? at.toLocaleString() : ""
   return (
-    <div
-      role="status"
-      aria-label="Reply held, not sent to Discord"
-      className="mt-2 rounded-md border px-3 py-2 text-xs"
-      style={{ borderColor: "var(--color-accent-gold)", color: "var(--color-text-muted)" }}
-    >
-      <div className="flex items-start gap-2">
-        <i className="ph-bold ph-shield-warning mt-0.5" style={{ color: "var(--color-accent-gold)" }} />
-        <span>{heldReplyReason(status)} Only you see it here; Discord has not received it.</span>
-      </div>
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        {confirming ? (
-          <>
-            <span>Send this reply to Discord exactly as written?</span>
-            <Button size="sm" disabled={busy} onClick={onRelease}>Send it</Button>
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirming(false)}>Cancel</Button>
-          </>
-        ) : (
-          <Button size="sm" variant="secondary" disabled={busy} onClick={() => setConfirming(true)}>
-            <i className="ph-bold ph-paper-plane-tilt text-xs" />
-            Release
-          </Button>
-        )}
-      </div>
-    </div>
+    <ApprovalCard
+      role={status.released ? "status" : "group"}
+      aria-label={status.released ? "Held reply sent" : "Reply held, not sent to Discord"}
+      icon="ph-discord-logo"
+      kind="Discord reply"
+      title={status.released ? (when || "You sent this reply") : "Send the reply above to Discord"}
+      reason={heldReplyReason(status)}
+      outcome={status.released ? { icon: "ph-paper-plane-tilt", tone: "text-accent-teal", label: "Sent to Discord" } : null}
+      actions={!status.released && <Button size="sm" disabled={busy} onClick={onRelease}>Send</Button>}
+    />
   )
 }
 
@@ -169,7 +142,7 @@ class DiscordApiError extends Error {
   constructor(readonly status: number, message: string) { super(message) }
 }
 
-type OutreachStatus = "held" | "review_unavailable" | "approved" | "delivery_failed" | "delivered" | "discarded"
+type OutreachStatus = "held" | "review_unavailable" | "approved" | "delivery_failed" | "delivered" | "discarded" | "replaced"
 
 type OutreachDraft = {
   bindingEntityId: string
@@ -183,7 +156,6 @@ type OutreachDraft = {
   originToolUseId?: string
   revision?: number
   status?: OutreachStatus
-  deliveryContent?: string
   deliveryChunks: string[]
   outputAssets: Array<{ assetId: string; description: string }>
   sentinel: DiscordOutboundStatus
@@ -202,13 +174,13 @@ type OutreachPlacement = {
   root: { readonly current: HTMLElement | null }
 }
 
-const OUTREACH_STATUS: Record<OutreachStatus, { icon: string; tone: string; label: string }> = {
-  held: { icon: "ph-shield-warning", tone: "text-amber-400", label: "Waiting for your approval" },
-  review_unavailable: { icon: "ph-shield-warning", tone: "text-amber-400", label: "Safety check unavailable" },
-  approved: { icon: "ph-paper-plane-tilt", tone: "text-amber-400", label: "Approved · waiting for Discord" },
-  delivery_failed: { icon: "ph-warning", tone: "text-amber-400", label: "Discord delivery failed" },
-  delivered: { icon: "ph-check", tone: "text-green-400", label: "Sent to Discord" },
-  discarded: { icon: "ph-prohibit", tone: "text-text-muted", label: "Draft discarded" },
+/** How a decided draft reads. The two that still wait for the owner have none. */
+const OUTREACH_OUTCOME: Partial<Record<OutreachStatus, ApprovalCardOutcome>> = {
+  approved: { icon: "ph-paper-plane-tilt", tone: "text-accent-gold", label: "Waiting for Discord" },
+  delivery_failed: { icon: "ph-warning", tone: "text-accent-red", label: "Not delivered" },
+  delivered: { icon: "ph-paper-plane-tilt", tone: "text-accent-teal", label: "Sent" },
+  discarded: { icon: "ph-prohibit", tone: "text-text-muted", label: "Discarded" },
+  replaced: { icon: "ph-arrow-bend-down-right", tone: "text-text-muted", label: "Replaced by a newer version" },
 }
 
 function outreachStatus(draft: OutreachDraft): OutreachStatus {
@@ -217,7 +189,7 @@ function outreachStatus(draft: OutreachDraft): OutreachStatus {
 
 function outreachReason(sent: DiscordOutboundStatus): string {
   if (sent.available === false) return "The safety check could not review this draft."
-  if (sent.outcome === "delivered") return "The edited draft passed the safety check and is ready for your decision."
+  if (sent.outcome === "delivered") return ""
   const flags = sent.signals ?? []
   if (flags.includes("credential") || flags.includes("image-credential")) return "The draft may contain a credential or secret."
   if (flags.includes("personal-data") || flags.includes("image-personal-data")) return "The draft may expose personal information."
@@ -294,7 +266,7 @@ function DiscussionOutreachApprovals({ discussionId, isStreaming, placement }: {
     return () => listRequest.current?.abort()
   }, [isStreaming, refresh])
 
-  const waiting = items.some(item => !["delivered", "discarded", "delivery_failed"].includes(outreachStatus(item)))
+  const waiting = items.some(item => !["delivered", "discarded", "replaced", "delivery_failed"].includes(outreachStatus(item)))
   useEffect(() => {
     if (!isStreaming && !waiting) return
     const tick = window.setInterval(() => {
@@ -327,32 +299,22 @@ function OutreachApprovalCard({ draft, discussionId, onChanged }: {
   discussionId: string
   onChanged: () => Promise<void>
 }) {
-  const [editing, setEditing] = useState(false)
-  const [text, setText] = useState("")
-  const [editRevision, setEditRevision] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
-  const revision = draft.revision ?? 0
   const state = outreachStatus(draft)
-  const pending = state === "held" || state === "review_unavailable"
-  const settled = state === "delivered" || state === "discarded"
-  const destination = draft.channelKind === "dm"
-    ? draft.channelName : `${draft.guildName ? `${draft.guildName} / ` : ""}#${draft.channelName}`
+  const outcome = OUTREACH_OUTCOME[state] ?? null
+  const title = draft.channelKind === "dm"
+    ? `Message ${draft.channelName}`
+    : `Post in #${draft.channelName}${draft.guildName ? ` on ${draft.guildName}` : ""}`
 
-  async function decide(action: "release" | "discard" | "edit") {
+  async function decide(action: "release" | "discard") {
     setBusy(true)
     setError("")
     try {
-      if (action === "edit") {
-        const path = `/bindings/${encodeURIComponent(draft.bindingEntityId)}/messages/${encodeURIComponent(draft.messageUid)}/edit?discussionId=${encodeURIComponent(discussionId)}`
-        await api(path, { method: "POST", body: JSON.stringify({ content: text, expectedRevision: editRevision }) })
-        setEditing(false)
-      } else {
-        const path = action === "release"
-          ? releaseHeldReplyPath(draft.bindingEntityId, draft.messageUid, discussionId)
-          : discardHeldOutreachPath(draft.bindingEntityId, draft.messageUid, discussionId)
-        await api(path + `&expectedRevision=${revision}`, { method: "POST" })
-      }
+      const path = action === "release"
+        ? releaseHeldReplyPath(draft.bindingEntityId, draft.messageUid, discussionId)
+        : discardHeldOutreachPath(draft.bindingEntityId, draft.messageUid, discussionId)
+      await api(path + `&expectedRevision=${draft.revision ?? 0}`, { method: "POST" })
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not update this Discord draft.")
     } finally {
@@ -361,71 +323,46 @@ function OutreachApprovalCard({ draft, discussionId, onChanged }: {
     }
   }
 
+  const retry = state === "approved" || state === "delivery_failed"
+  const reason = draft.canRelease || outcome ? outreachReason(draft.sentinel) : "The original Discord session is unavailable, so this can't be sent."
   return (
-    <ChatApprovalFrame pending={pending} {...OUTREACH_STATUS[state]} role={pending ? "group" : "status"}
-      aria-label={`Discord draft for ${destination}`} data-slot="discord-outreach-approval" aria-busy={busy}>
-      <p className="mt-1 break-words text-text-primary">{draft.channelKind === "dm" ? "Discord DM to " : "Discord post in "}{destination}</p>
-      {pending && <p className="mt-1 text-text-muted">{outreachReason(draft.sentinel)}</p>}
-      {draft.statusAt && settled && <time className="mt-1 block text-text-muted" dateTime={draft.statusAt}>
-        {new Date(draft.statusAt).toLocaleString()}
-      </time>}
-      {editing ? (
-        <label className="mt-1 block text-text-muted">
-          Draft
-          <textarea className="mt-1 block w-full rounded border border-border bg-surface px-2 py-1.5 text-text-primary"
-            rows={4} value={text} maxLength={16000} onChange={event => setText(event.target.value)} />
-        </label>
-      ) : (
-        <details className="mt-1 text-text-muted" open={pending || undefined}>
-          <summary className="cursor-pointer">Draft</summary>
-          <div className="mt-1 max-h-48 overflow-auto rounded bg-overlay-6 px-2 py-1.5 text-text-primary">
-            {draft.deliveryChunks.map((chunk, index) => <p key={index} className="whitespace-pre-wrap break-words">{chunk}</p>)}
-            {draft.outputAssets.length > 0 && (
-              <ul aria-label="Discord attachments" className="mt-2 flex flex-wrap gap-2">
-                {draft.outputAssets.map((asset, index) => {
-                  const preview = outreachAssetImagePath(asset.assetId)
-                  return <li key={`${asset.assetId}-${index}`} className="max-w-40 break-words">
-                    {preview && <img className="max-h-24 rounded object-contain" loading="lazy" src={preview} alt="" />}
-                    <span>{asset.description || "Attachment"}</span>
-                  </li>
-                })}
-              </ul>
-            )}
-          </div>
-        </details>
-      )}
-      {pending && !draft.canRelease && <p className="mt-1 text-text-muted">The original Discord session is unavailable.</p>}
-      {!settled && (
-        <div className="mt-2.5 flex flex-wrap gap-1.5">
-          {editing ? (
-            <>
-              <Button size="sm" disabled={busy || !text.trim() || editRevision !== revision}
-                onClick={() => void decide("edit")}>Save and check</Button>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => setEditing(false)}>Cancel</Button>
-            </>
-          ) : (
-            <>
-              {draft.canRelease && <Button size="sm" disabled={busy} onClick={() => void decide("release")}>
-                {state === "approved" || state === "delivery_failed" ? "Retry release" : "Release to Discord"}
-              </Button>}
-              {pending && draft.canRelease && draft.canDiscard && draft.revision !== undefined && (
-                <Button size="sm" variant="secondary" disabled={busy} onClick={() => {
-                  setText(draft.deliveryContent ?? draft.deliveryChunks.join("\n"))
-                  setEditRevision(revision)
-                  setEditing(true)
-                }}>Edit</Button>
-              )}
-              {draft.canDiscard && <Button size="sm" variant="outline" disabled={busy}
-                onClick={() => void decide("discard")}>Discard</Button>}
-            </>
-          )}
-        </div>
-      )}
-      {editing && editRevision !== revision && <p role="alert" className="mt-2 text-xs text-amber-300">
-        This draft changed. Cancel and reopen Edit to review the latest version.
-      </p>}
-      {error && <p role="alert" className="mt-2 text-xs text-red-400">{error}</p>}
-    </ChatApprovalFrame>
+    <ApprovalCard
+      role={outcome ? "status" : "group"}
+      aria-label={`Discord draft: ${title}`}
+      aria-busy={busy}
+      data-slot="discord-outreach-approval"
+      data-status={state}
+      icon="ph-discord-logo"
+      kind="Discord message"
+      title={title}
+      reason={reason}
+      outcome={outcome}
+      error={error}
+      actions={(draft.canRelease || draft.canDiscard) && state !== "delivered" && state !== "discarded" && state !== "replaced" && <>
+        {draft.canRelease && <Button size="sm" variant={retry ? "secondary" : "default"} disabled={busy}
+          onClick={() => void decide("release")}>{retry ? "Try again" : "Send"}</Button>}
+        {draft.canDiscard && <Button size="sm" variant="ghost" disabled={busy}
+          onClick={() => void decide("discard")}>Discard</Button>}
+      </>}
+    >
+      <div className="max-h-64 overflow-auto">
+        {draft.deliveryChunks.map((chunk, index) => <p key={index} className="whitespace-pre-wrap break-words">{chunk}</p>)}
+        {draft.outputAssets.length > 0 && (
+          <ul aria-label="Discord attachments" className="mt-2 flex flex-wrap gap-2">
+            {draft.outputAssets.map((asset, index) => {
+              const preview = outreachAssetImagePath(asset.assetId)
+              return <li key={`${asset.assetId}-${index}`} className="max-w-full break-words">
+                {preview
+                  ? <a href={preview} target="_blank" rel="noreferrer" title="Open full size">
+                      <img className="max-h-48 max-w-full rounded-md object-contain" loading="lazy" src={preview} alt={asset.description || "Attachment"} />
+                    </a>
+                  : <span>{asset.description || "Attachment"}</span>}
+              </li>
+            })}
+          </ul>
+        )}
+      </div>
+    </ApprovalCard>
   )
 }
 

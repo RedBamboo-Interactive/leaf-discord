@@ -1489,48 +1489,70 @@ public sealed class DiscordOutboundReviewTests
     }
 
     [Fact]
-    public async Task Editing_a_held_outreach_rechecks_and_cannot_send_until_the_new_revision_is_released()
+    public async Task A_new_version_closes_the_waiting_draft_and_waits_for_the_owner_even_when_clean()
     {
         var f = await PrivateOutreachFixture.CreateAsync(_ => Leak);
-        var original = new DiscordBindingMessageRequest("First draft.", "edit-key", DeliveryContent: "First draft.",
-            OutputAssets: [new("test.png", "illustration")]);
-        var held = await Assert.ThrowsAsync<DiscordSentinelRefusedException>(() => f.SubmitAsync(original));
-        var uid = Assert.IsType<string>(held.ApprovalMessageUid);
+        var original = new DiscordBindingMessageRequest("First draft.", "first-key");
+        var first = (await Assert.ThrowsAsync<DiscordSentinelRefusedException>(() => f.SubmitAsync(original))).ApprovalMessageUid!;
         f.Restart(_ => Clean);
 
-        var edited = await f.Harness.Coordinator.EditPrivateOutreachAsync(
-            f.Binding, f.Origin, uid, "The revised draft.", 0, default);
-        Assert.NotNull(edited);
-        Assert.Equal(uid, edited.MessageUid);
-        Assert.Equal(1, edited.Revision);
-        Assert.True(edited.IsOpen);
-        Assert.Equal("delivered", JsonRead.String(edited.Review, "outcome"));
-        Assert.Single(f.Harness.Sentinel.Requests);
-        Assert.Single(edited.Prepared.OutputAssets);
+        var next = new DiscordBindingMessageRequest("The revised draft.", "second-key", ReplacesMessageUid: first);
+        var waiting = await Assert.ThrowsAsync<DiscordSentinelRefusedException>(() => f.SubmitAsync(next));
+        var second = waiting.ApprovalMessageUid!;
+        Assert.NotEqual(first, second);
+        Assert.Equal("delivered", JsonRead.String(waiting.Review, "outcome"));
         Assert.Empty(f.Gateway.Messages);
         Assert.Empty(await f.Harness.Deliveries.PendingOutboundAsync(f.Binding.BindingId));
+        Assert.Equal(second, Assert.Single(await f.Store.ListOpenAsync(f.Origin.Id, default)).MessageUid);
 
-        var replay = await Assert.ThrowsAsync<DiscordSentinelRefusedException>(() => f.SubmitAsync(original));
-        Assert.Equal(uid, replay.ApprovalMessageUid);
-        Assert.Single(f.Harness.Sentinel.Requests);
-        await Assert.ThrowsAsync<DiscordOutreachConflictException>(() => f.ReleaseAsync(uid));
-        await Assert.ThrowsAsync<DiscordOutreachConflictException>(() => f.DiscardAsync(uid));
-        await Assert.ThrowsAsync<DiscordOutreachConflictException>(() =>
-            f.Harness.Coordinator.EditPrivateOutreachAsync(f.Binding, f.Origin, uid, "A stale edit.", 0, default));
+        var closed = (await f.Store.FindAsync(f.Binding.EntityId, first, default))!.Draft;
+        Assert.Equal(second, closed.ReplacedBy);
+        Assert.Equal("discord_outreach_discarded",
+            (await Assert.ThrowsAsync<DiscordOutreachConflictException>(() => f.ReleaseAsync(first))).Code);
+        Assert.Equal("discord_outreach_discarded",
+            (await Assert.ThrowsAsync<DiscordOutreachConflictException>(() => f.SubmitAsync(original))).Code);
 
-        var release = await f.Harness.Coordinator.ReleasePrivateOutreachAsync(
-            f.Binding, f.Origin, uid, "owner-1", f.Subscriptions, default, expectedRevision: 1);
-        Assert.Equal(DiscordReleaseOutcome.Released, release.Outcome);
+        // An exact retry finds the same draft; another version of the closed one is refused.
+        Assert.Equal(second, (await Assert.ThrowsAsync<DiscordSentinelRefusedException>(() => f.SubmitAsync(next))).ApprovalMessageUid);
+        Assert.Equal("discord_outreach_already_decided", (await Assert.ThrowsAsync<DiscordOutreachConflictException>(() =>
+            f.SubmitAsync(new("Third", "third-key", ReplacesMessageUid: first)))).Code);
+
+        Assert.Equal(DiscordReleaseOutcome.Released, (await f.ReleaseAsync(second)).Outcome);
         Assert.Equal("The revised draft.", Assert.Single(f.Gateway.Messages).Content);
-        var pending = Assert.Single(await f.Harness.Deliveries.PendingOutboundAsync(f.Binding.BindingId));
-        Assert.Equal("The revised draft.", pending.Payload?["content"]?.GetValue<string>());
-        Assert.Equal("approved", await f.Harness.Deliveries.OutreachDeliveryStateAsync(edited, default));
-        await f.Harness.Deliveries.MarkSentAsync(pending, "123456789012345678");
-        Assert.Equal("delivered", await f.Harness.Deliveries.OutreachDeliveryStateAsync(edited, default));
+    }
+
+    [Fact]
+    public async Task A_new_version_finishes_after_a_crash_that_only_closed_the_old_draft()
+    {
+        var f = await PrivateOutreachFixture.CreateAsync(_ => Leak);
+        var first = (await Assert.ThrowsAsync<DiscordSentinelRefusedException>(() =>
+            f.SubmitAsync(new("First draft.", "first-key")))).ApprovalMessageUid!;
+        var next = new DiscordBindingMessageRequest("The revised draft.", "second-key", ReplacesMessageUid: first);
+        var second = (await Assert.ThrowsAsync<DiscordSentinelRefusedException>(() => f.SubmitAsync(next))).ApprovalMessageUid!;
+        var row = (await f.Store.FindAsync(f.Binding.EntityId, second, default))!.Entity;
+        await f.Harness.Entities.DeleteAsync(row.Id);
         Assert.Empty(await f.Store.ListOpenAsync(f.Origin.Id, default));
-        Assert.Equal(uid, Assert.Single(await f.Store.ListReviewableAsync(f.Origin.Id, default, includeResolved: true)).MessageUid);
-        Assert.Equal(uid, (await f.SubmitAsync(original)).MessageUid);
-        Assert.Equal(1, f.Gateway.Injections);
+
+        Assert.Equal(second, (await Assert.ThrowsAsync<DiscordSentinelRefusedException>(() => f.SubmitAsync(next))).ApprovalMessageUid);
+        Assert.Equal(second, Assert.Single(await f.Store.ListOpenAsync(f.Origin.Id, default)).MessageUid);
+    }
+
+    [Fact]
+    public async Task A_new_version_cannot_replace_a_decided_or_unknown_draft()
+    {
+        var f = await PrivateOutreachFixture.CreateAsync(_ => Leak);
+        var sent = (await Assert.ThrowsAsync<DiscordSentinelRefusedException>(() =>
+            f.SubmitAsync(new("Approved draft.", "first-key")))).ApprovalMessageUid!;
+        await f.ReleaseAsync(sent);
+        var reviews = f.Harness.Sentinel.Requests.Count;
+
+        Assert.Equal("discord_outreach_already_decided", (await Assert.ThrowsAsync<DiscordOutreachConflictException>(() =>
+            f.SubmitAsync(new("Late change", "second-key", ReplacesMessageUid: sent)))).Code);
+        Assert.Equal("discord_outreach_not_found", (await Assert.ThrowsAsync<DiscordOutreachConflictException>(() =>
+            f.SubmitAsync(new("Lost change", "third-key", ReplacesMessageUid: "discord-outreach-unknown")))).Code);
+        Assert.Equal(reviews, f.Harness.Sentinel.Requests.Count);
+        Assert.Empty(await f.Store.ListOpenAsync(f.Origin.Id, default));
+        Assert.Equal("Approved draft.", Assert.Single(f.Gateway.Messages).Content);
     }
 
     [Fact]

@@ -734,6 +734,13 @@ POST /api/apps/leaf-discord/bindings/{id}/messages/{messageUid}/release?discussi
 POST /api/apps/leaf-discord/bindings/{id}/messages/{messageUid}/discard?discussionId=<origin>
 ```
 
+The card takes no text. When the owner asks for a change in the discussion, the Agent sends
+the new version to `POST /bindings/{id}/messages` with a new `idempotencyKey` and
+`replacesMessageUid` set to the waiting draft's `messageUid`. The old draft closes as
+`replaced` before the new one is stored, so it can never be sent. The new version always waits
+for the owner: 202 with `approvalPending: true` when the Sentinel is satisfied, otherwise the
+answers above. A decided, unknown or foreign draft returns 409 and nothing changes.
+
 The list returns `{ items }` with the target channel and guild IDs and names, canonical
 `content`, `deliveryContent`, exact `deliveryChunks`, `outputAssets`, and the `sentinel`
 verdict. The discussion owner needs a signed-in human session and the owner or admin role.

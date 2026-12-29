@@ -115,6 +115,14 @@ public sealed class LeafDiscordPlugin : ILeafPlugin
             }
             catch (DiscordSentinelRefusedException ex)
             {
+                // A new version of a draft the person asked to change: nothing was refused, it waits for them.
+                if (ex.ApprovalMessageUid is { } waitingUid && JsonRead.String(ex.Review, "outcome") == "delivered")
+                    return Results.Json(new
+                    {
+                        approvalPending = true,
+                        messageUid = waitingUid,
+                        message = "The new version waits for the person in this discussion. Nothing was sent to Discord.",
+                    }, statusCode: StatusCodes.Status202Accepted);
                 // The calling session wrote the content; it gets what the Sentinel did and why.
                 if (ex.ApprovalMessageUid is { } messageUid)
                     return Results.Json(new
