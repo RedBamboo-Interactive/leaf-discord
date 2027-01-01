@@ -20,6 +20,7 @@ const PERMISSIONS = [
   { kind: "process", target: "npx.cmd", reason: "One-shot owner-authorized Wrangler lab secret installation" },
 ]
 const SLOTS = [
+  { surface: "backend", role: "contributes", id: "nova-discord-unanswered-live", target: "nova", slot: "live-event", contract: "leaf.live-event/1" },
   { surface: "frontend", role: "contributes", id: "discord", target: "nova", slot: "app-section" },
   { surface: "frontend", role: "contributes", id: "discord-outreach-approvals", target: "nova", slot: "discussion-notices" },
   { surface: "frontend", role: "contributes", id: "discord-outreach-inline", target: "nova", slot: "discussion-transcript-notices" },
@@ -138,11 +139,11 @@ export function validateInput(input, manifest, packageJson) {
   if (manifest.build !== undefined) fail("Source plugin.json must not contain release build evidence.")
   same(manifest.requires, ["entities", "records", "discussions", "assets", "nova"], "kernel capability requirements")
   same(manifest.permissions, PERMISSIONS, "permissions")
-  if (manifest.backend.extensions !== undefined && manifest.backend.extensions.length !== 0) {
-    fail("Discord declares no backend extension contributions.")
-  }
+  same(manifest.backend.extensions?.map(({ id, target, slot, contract }) => ({ id, target, slot, contract })),
+    SLOTS.filter((item) => item.surface === "backend").map(({ id, target, slot, contract }) => ({ id, target, slot, contract })),
+    "backend extension contributions")
   same(manifest.frontend.extensions?.map(({ id, target, slot }) => ({ id, target, slot })),
-    SLOTS.map(({ id, target, slot }) => ({ id, target, slot })), "frontend extension contributions")
+    SLOTS.filter((item) => item.surface === "frontend").map(({ id, target, slot }) => ({ id, target, slot })), "frontend extension contributions")
   if (packageJson.private !== true) fail("Discord frontend must remain private and package-only.")
   same(input.redbamboo.inputs.map((item) => [item.id, item.name, item.sourcePath]), SHARED, "RedBamboo fan-in")
   for (const [index, item] of input.redbamboo.inputs.entries()) {
