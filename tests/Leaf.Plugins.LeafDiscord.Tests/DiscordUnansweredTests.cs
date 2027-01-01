@@ -265,6 +265,15 @@ public sealed class DiscordUnansweredTests
         await h.AskAsync(dm, "1001", "Juju", "hello");
         h.End(dm, outcome, stopReason: stopReason);
         await h.ReconcileAsync(dm);
+        if (stopReason.EndsWith("restart", StringComparison.Ordinal))
+        {
+            // A restart heals by itself: the person only hears about it if the second try fails too.
+            Assert.Empty(await h.PostedAsync(dm));
+            h.Clock.Advance(TimeSpan.FromMinutes(1));
+            await h.ReconcileAsync(dm);
+            h.End(dm, outcome, stopReason: stopReason);
+            await h.ReconcileAsync(dm);
+        }
 
         Assert.Equal(English, Assert.Single(await h.PostedAsync(dm)));
         Assert.Single(h.OwnerLines);
@@ -332,6 +341,245 @@ public sealed class DiscordUnansweredTests
         Assert.Null((await h.ReadAsync(dm)).Unanswered);
     }
 
+    [Theory]
+    [InlineData("usage_limit", 2)]
+    [InlineData("authentication", 2)]
+    [InlineData("other", 5)]
+    public async Task Once_the_cause_is_gone_the_message_is_answered_without_being_written_again(string kind, int minutes)
+    {
+        var h = await Harness.CreateAsync();
+        var dm = await h.BindingAsync("dm", "Juju");
+        await h.AskAsync(dm, "1001", "Juju", "hello, what is this?");
+        h.Fail(dm, "You've hit your limit", kind);
+        await h.ReconcileAsync(dm);
+        Assert.Empty(h.Retries);
+
+        h.Clock.Advance(TimeSpan.FromMinutes(minutes) - TimeSpan.FromSeconds(1));
+        await h.ReconcileAsync(dm);
+        Assert.Empty(h.Retries);
+
+        h.Clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.False(await h.ReconcileAsync(dm));
+        var retry = Assert.Single(h.Retries);
+        Assert.Equal("unanswered-1001-1", retry.RequestId);
+        Assert.Equal("1001", retry.Metadata!["unanswered_message_notice"]!["message_id"]!.GetValue<string>());
+        // It names the message and repeats none of it.
+        Assert.DoesNotContain("what is this", retry.Content + retry.Metadata.ToJsonString());
+
+        // While that turn runs, and in every sweep after it, nothing else is asked.
+        await h.ReconcileAsync(dm);
+        h.Answer(dm, "It is a portal.");
+        await h.ReconcileAsync(dm);
+        h.Clock.Advance(TimeSpan.FromHours(20));
+        await h.ReconcileAsync(dm);
+
+        Assert.Single(h.Retries);
+        Assert.Null((await h.ReadAsync(dm)).Unanswered);
+        Assert.Equal([English], await h.PostedAsync(dm));
+    }
+
+    [Theory]
+    [InlineData("failed", "transient", null)]
+    [InlineData(null, null, "maintenance_restart")]
+    public async Task A_failure_that_heals_within_a_minute_is_answered_and_never_mentioned(string? outcome, string? kind, string? stop)
+    {
+        var h = await Harness.CreateAsync();
+        var dm = await h.BindingAsync("dm", "Juju");
+        await h.AskAsync(dm, "1001", "Juju", "hello");
+        h.End(dm, outcome, kind is null ? null : "API Error: 529 Overloaded", stop, kind);
+        await h.ReconcileAsync(dm);
+        h.Clock.Advance(TimeSpan.FromMinutes(1));
+        await h.ReconcileAsync(dm);
+        Assert.Single(h.Retries);
+
+        h.Answer(dm, "Hi!");
+        await h.ReconcileAsync(dm);
+
+        Assert.Empty(await h.PostedAsync(dm));
+        Assert.Empty(h.OwnerLines);
+    }
+
+    [Fact]
+    public async Task A_lasting_outage_is_retried_further_and_further_apart_said_once_and_given_up_after_a_day()
+    {
+        var h = await Harness.CreateAsync();
+        var dm = await h.BindingAsync("dm", "Juju");
+        await h.AskAsync(dm, "1001", "Juju", "hello");
+        h.Fail(dm, "You've hit your limit", "usage_limit");
+        for (var minute = 0; minute < 26 * 60; minute++)
+        {
+            var before = h.Retries.Count;
+            await h.ReconcileAsync(dm);
+            if (h.Retries.Count > before) h.Fail(dm, "You've hit your limit", "usage_limit");
+            h.Clock.Advance(TimeSpan.FromMinutes(1));
+        }
+
+        Assert.InRange(h.Retries.Count, 6, 8);
+        Assert.Equal(h.Retries.Count, h.Retries.Select(retry => retry.RequestId).Distinct().Count());
+        Assert.Equal([English], await h.PostedAsync(dm));
+        Assert.Single(h.OwnerLines);
+        Assert.Null((await h.ReadAsync(dm)).Unanswered);
+    }
+
+    [Fact]
+    public async Task An_unknown_error_is_tried_twice_only()
+    {
+        var h = await Harness.CreateAsync();
+        var dm = await h.BindingAsync("dm", "Juju");
+        await h.AskAsync(dm, "1001", "Juju", "hello");
+        h.Fail(dm, RefusedModel);
+        for (var i = 0; i < 20; i++)
+        {
+            var before = h.Retries.Count;
+            await h.ReconcileAsync(dm);
+            if (h.Retries.Count > before) h.Fail(dm, RefusedModel);
+            h.Clock.Advance(TimeSpan.FromHours(1));
+        }
+        Assert.Equal(2, h.Retries.Count);
+    }
+
+    [Theory]
+    [InlineData(false)] // Someone else wrote since, or the message was deleted.
+    [InlineData(null)]  // Discord cannot say.
+    public async Task Nothing_is_asked_when_the_message_no_longer_waits_or_nobody_can_tell(bool? awaited)
+    {
+        var h = await Harness.CreateAsync();
+        var channel = await h.BindingAsync("guild_channel", "general");
+        await h.AskAsync(channel, "1001", "Juju", "what is this?", new DiscordAddressing(true, false, false, null));
+        h.Fail(channel, RefusedModel);
+        await h.ReconcileAsync(channel);
+        h.Awaited = awaited;
+        h.Clock.Advance(TimeSpan.FromMinutes(5));
+
+        // Unknown is asked about again; a settled no is not.
+        Assert.Equal(awaited is not null, await h.ReconcileAsync(channel));
+        Assert.Empty(h.Retries);
+        h.Awaited = true;
+        h.Clock.Advance(TimeSpan.FromHours(2));
+        await h.ReconcileAsync(channel);
+        Assert.Equal(awaited is null ? 1 : 0, h.Retries.Count);
+    }
+
+    [Theory]
+    [InlineData("led")]
+    [InlineData("answered")]
+    [InlineData("newer")]
+    public async Task A_lead_an_answer_or_a_newer_message_cancels_the_attempt(string meanwhile)
+    {
+        var h = await Harness.CreateAsync();
+        var dm = await h.BindingAsync("dm", "Juju");
+        await h.AskAsync(dm, "1001", "Juju", "hello");
+        h.Fail(dm, RefusedModel);
+        await h.ReconcileAsync(dm);
+
+        if (meanwhile == "led")
+            await h.Coordinator.Leads.ClaimAsync(dm, "2cc00179", Owner, "nova", TimeSpan.FromHours(1), h.Clock.GetUtcNow());
+        if (meanwhile == "answered") h.Write(dm, "The owner asked me to tell you it is a portal.");
+        if (meanwhile == "newer")
+        {
+            await h.AskAsync(dm, "1002", "Juju", "never mind, and this?");
+            h.Answer(dm, "That is a door.");
+        }
+        h.Clock.Advance(TimeSpan.FromMinutes(30));
+        await h.ReconcileAsync(dm);
+
+        Assert.Empty(h.Retries);
+    }
+
+    [Fact]
+    public async Task Nothing_is_said_while_the_quick_attempt_runs_and_its_failure_is_said_in_their_language()
+    {
+        var h = await Harness.CreateAsync();
+        var dm = await h.BindingAsync("dm", "Juju");
+        await h.AskAsync(dm, "1001", "Juju", "bonjour");
+        h.End(dm, null, stopReason: "maintenance_restart");
+        await h.ReconcileAsync(dm);
+        h.Clock.Advance(TimeSpan.FromMinutes(1));
+        await h.ReconcileAsync(dm);
+        Assert.Single(h.Retries);
+        h.RetryShown(dm);
+
+        // The attempt's turn has not ended: the record still shows the one before it.
+        Assert.False(await h.ReconcileAsync(dm));
+        Assert.Empty(await h.PostedAsync(dm));
+
+        // The bridge's own English line in the transcript is nobody's language.
+        h.End(dm, null, stopReason: "maintenance_restart");
+        await h.ReconcileAsync(dm);
+        Assert.Equal([French], await h.PostedAsync(dm));
+    }
+
+    [Fact]
+    public async Task An_attempt_that_cannot_be_handed_over_is_said_once_and_comes_back_as_the_same_one()
+    {
+        var h = await Harness.CreateAsync();
+        var dm = await h.BindingAsync("dm", "Juju");
+        await h.AskAsync(dm, "1001", "Juju", "hello");
+        h.End(dm, null, stopReason: "maintenance_restart");
+        await h.ReconcileAsync(dm);
+        h.Sessions.Unreachable = true;
+        h.Clock.Advance(TimeSpan.FromMinutes(1));
+        await h.ReconcileAsync(dm);
+        h.Clock.Advance(TimeSpan.FromMinutes(5));
+        await h.ReconcileAsync(dm);
+
+        Assert.Equal([English], await h.PostedAsync(dm));
+        Assert.Single(h.OwnerLines);
+
+        h.Sessions.Unreachable = false;
+        h.Clock.Advance(TimeSpan.FromMinutes(4));
+        await h.ReconcileAsync(dm);
+        Assert.Empty(h.Retries);
+        h.Clock.Advance(TimeSpan.FromMinutes(1));
+        await h.ReconcileAsync(dm);
+        Assert.Equal("unanswered-1001-1", Assert.Single(h.Retries).RequestId);
+    }
+
+    [Fact]
+    public async Task A_stop_right_after_the_attempt_was_admitted_asks_for_the_same_turn()
+    {
+        var h = await Harness.CreateAsync();
+        var dm = await h.BindingAsync("dm", "Juju");
+        await h.AskAsync(dm, "1001", "Juju", "hello");
+        h.Fail(dm, RefusedModel);
+        await h.ReconcileAsync(dm);
+        var before = (await h.ReadAsync(dm)).Unanswered!;
+        h.Clock.Advance(TimeSpan.FromMinutes(5));
+        await h.ReconcileAsync(dm);
+
+        // The record as a stop between the admission and its mark leaves it.
+        await h.Bindings.SetUnansweredAsync(await h.ReadAsync(dm), before);
+        await h.ReconcileAsync(dm);
+
+        Assert.Equal(["unanswered-1001-1", "unanswered-1001-1"], h.Retries.Select(retry => retry.RequestId));
+    }
+
+    [Fact]
+    public async Task A_newer_message_in_the_same_outage_starts_its_own_attempts()
+    {
+        var h = await Harness.CreateAsync();
+        var dm = await h.BindingAsync("dm", "Juju");
+        await h.AskAsync(dm, "1001", "Juju", "hello");
+        h.Fail(dm, "You've hit your limit", "usage_limit");
+        for (var i = 0; i < 4; i++)
+        {
+            h.Clock.Advance(TimeSpan.FromMinutes(40));
+            await h.ReconcileAsync(dm);
+            if (h.Retries.Count == i) break;
+            h.Fail(dm, "You've hit your limit", "usage_limit");
+            await h.ReconcileAsync(dm);
+        }
+
+        await h.AskAsync(dm, "1002", "Juju", "are you there?");
+        h.Fail(dm, "You've hit your limit", "usage_limit");
+        await h.ReconcileAsync(dm);
+        h.Clock.Advance(TimeSpan.FromMinutes(2));
+        await h.ReconcileAsync(dm);
+
+        Assert.Equal("unanswered-1002-1", h.Retries[^1].RequestId);
+        Assert.Equal([English], await h.PostedAsync(dm));
+    }
+
     [Fact]
     public async Task A_clear_forgets_who_was_waiting()
     {
@@ -368,6 +616,11 @@ public sealed class DiscordUnansweredTests
         public required ManualClock Clock { get; init; }
         public required LiveBus Live { get; init; }
         public IReadOnlyList<string> OwnerLines => Live.Lines;
+        /// <summary>The bridge's own turns asking for an answer again.</summary>
+        public IReadOnlyList<ExternalConversationInput> Retries
+            => Sessions.Sent.Where(input => input.RequestId.StartsWith("unanswered-", StringComparison.Ordinal)).ToArray();
+        /// <summary>What Discord says about the message: still waiting, not any more, or unknown.</summary>
+        public bool? Awaited { get; set; } = true;
 
         public static async Task<Harness> CreateAsync(
             Func<UntrustedContentReviewRequest, UntrustedContentVerdict>? decide = null)
@@ -391,7 +644,7 @@ public sealed class DiscordUnansweredTests
             var notifier = new DiscordUnansweredNotifier(live, bindings, new DiscordAgentResolver(entities),
                 NullLogger<DiscordUnansweredNotifier>.Instance);
             live.Project = notifier.ProjectAsync;
-            return new Harness
+            var harness = new Harness
             {
                 Entities = entities, Bindings = bindings, Deliveries = deliveries, Sessions = provider,
                 Compute = compute, Clock = clock, Live = live,
@@ -404,6 +657,8 @@ public sealed class DiscordUnansweredTests
                     new Sentinel(decide ?? (_ => new("low", [], "", true, UntrustedContentIsolation.Unknown))), clock,
                     unansweredNotifier: notifier),
             };
+            harness.Coordinator.StillAwaited[ApplicationId] = (_, _, _) => Task.FromResult(harness.Awaited);
+            return harness;
         }
 
         public async Task<DiscordBinding> BindingAsync(string kind, string name)
@@ -427,22 +682,26 @@ public sealed class DiscordUnansweredTests
         public void Write(DiscordBinding binding, string text)
             => Add(binding, "assistant", text, $"reply-{sequence + 1}");
 
+        /// <summary>The bridge's own turn as the session's transcript shows it.</summary>
+        public void RetryShown(DiscordBinding binding)
+            => Add(binding, "user", DiscordConversationCoordinator.RetryDisplayContent, $"retry-{sequence + 1}");
+
         public void Answer(DiscordBinding binding, string text)
         {
             Write(binding, text);
             End(binding, "completed");
         }
 
-        public void Fail(DiscordBinding binding, string error)
+        public void Fail(DiscordBinding binding, string error, string kind = "other")
         {
             Sessions.Messages(binding.SessionId!).Add(new ExternalConversationMessage(
                 new ExternalConversationCursor("epoch-1", ++sequence), $"error-{sequence}",
                 "assistant", "error", error, Clock.GetUtcNow()));
-            End(binding, "failed", error);
+            End(binding, "failed", error, errorKind: kind);
         }
 
         /// <summary>The shape GET /ai-session/sessions/{id} answers with.</summary>
-        public void End(DiscordBinding binding, string? outcome, string? error = null, string? stopReason = null)
+        public void End(DiscordBinding binding, string? outcome, string? error = null, string? stopReason = null, string? errorKind = null)
             => Compute.Sessions[binding.SessionId!] = new JsonObject
             {
                 ["session"] = new JsonObject
@@ -456,7 +715,7 @@ public sealed class DiscordUnansweredTests
                         ["endedAt"] = Clock.GetUtcNow().ToString("O"),
                         ["error"] = error,
                         ["transient"] = false,
-                        ["errorKind"] = error is null ? null : "other",
+                        ["errorKind"] = error is null ? null : errorKind ?? "other",
                     },
                 },
             };
@@ -493,7 +752,14 @@ public sealed class DiscordUnansweredTests
 
         public Task<ExternalConversationAdmission> SendAsync(
             ExternalConversationHandle handle, ExternalConversationInput input, CancellationToken ct = default)
-            => Task.FromResult(new ExternalConversationAdmission($"uid-{input.RequestId}", "delivered"));
+        {
+            if (Unreachable) throw new HttpRequestException("No connection could be made");
+            Sent.Add(input);
+            return Task.FromResult(new ExternalConversationAdmission($"uid-{input.RequestId}", "delivered"));
+        }
+
+        public List<ExternalConversationInput> Sent { get; } = [];
+        public bool Unreachable { get; set; }
 
         public Task<ExternalConversationPage> ReadSettledAsync(
             ExternalConversationHandle handle, ExternalConversationCursor? after = null,

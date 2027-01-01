@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Leaf.Sdk.Services;
@@ -7,11 +8,20 @@ namespace Leaf.Plugins.LeafDiscord;
 
 /// <summary>
 /// Sees to it that a message which ended without an answer, because its turn failed, does not end in
-/// silence: the person gets one fixed line and the owner is told who is waiting and why.
+/// silence: the person gets one fixed line, the owner is told who is waiting and why, and the answer
+/// still comes once the cause is gone.
 /// </summary>
 public sealed partial class DiscordConversationCoordinator
 {
     private const int AftermathMessages = 200;
+    internal const string RetryDisplayContent = "The previous turn failed before it answered. The answer was asked for again.";
+
+    /// <summary>
+    /// Whether a message is still where the conversation stands on Discord: it exists and nobody else
+    /// has written since. Null when Discord could not say. Each connected bot supplies its own.
+    /// </summary>
+    internal ConcurrentDictionary<string, Func<DiscordBinding, string, CancellationToken, Task<bool?>>> StillAwaited { get; }
+        = new(StringComparer.Ordinal);
 
     /// <summary>Starts following a message just admitted to the session. Called under the binding's gate.</summary>
     private async Task<DiscordBinding> FollowAnswerAsync(
@@ -25,7 +35,7 @@ public sealed partial class DiscordConversationCoordinator
         return await bindings.SetUnansweredAsync(binding,
             new DiscordUnanswered(discordMessageId, messageUid, person, askedAt)
             {
-                Failure = binding.Unanswered?.Failure?.With(person),
+                Failure = binding.Unanswered?.Failure?.MetBy(person),
             }, ct);
     }
 
@@ -43,6 +53,10 @@ public sealed partial class DiscordConversationCoordinator
             || await ActiveLeadAsync(binding, ct) is not null)
             return await StopFollowingAsync(binding, ct);
 
+        // Told, and the next attempt is not due yet: nothing to ask RedCompute meanwhile.
+        if (waiting.Failure is { Told: true, RetryAt: { } notBefore } && notBefore > clock.GetUtcNow())
+            return true;
+
         var turn = await ReadLastTurnAsync(binding, ct);
         if (turn?.EndedAt is not { } endedAt || endedAt < waiting.AskedAt) return false;
         // Completed (a deliberate no-reply included) or stopped by someone: nothing failed.
@@ -55,15 +69,88 @@ public sealed partial class DiscordConversationCoordinator
             var opened = waiting.Failure ?? new DiscordAnswerFailure(turn.TurnId, kind, turn.Error, endedAt, []);
             waiting = waiting with
             {
-                Failure = (opened with { TurnId = turn.TurnId, Kind = kind, Error = turn.Error }).With(waiting.Person),
+                Failure = (opened with { TurnId = turn.TurnId, Kind = kind, Error = turn.Error })
+                    .With(waiting.Person).Scheduled(clock.GetUtcNow()),
             };
             binding = await bindings.SetUnansweredAsync(binding, waiting, ct);
             logger.LogWarning(
                 "Discord message {MessageId} on {BindingId} got no answer: turn {TurnId} failed ({Kind}): {Error}",
                 waiting.MessageId, binding.BindingId, turn.TurnId, kind, turn.Error);
+            if (waiting.Failure!.RetryAt is { } due) RetryDue?.Invoke(binding, due);
         }
-        await TellAsync(binding, waiting, texts, ct);
+        // The attempt already admitted has not ended.
+        else if (waiting.Failure!.RetrySent) return false;
+
+        if (waiting.Failure.RetryAt <= clock.GetUtcNow())
+        {
+            try
+            {
+                return await AskAgainAsync(binding, waiting, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // The session cannot even be asked: whoever waits hears it now, and the same attempt,
+                // under the same request ID, comes back later.
+                logger.LogWarning("Could not ask again for Discord message {MessageId} on {BindingId}: {Reason}",
+                    waiting.MessageId, binding.BindingId, ex.Message);
+                var later = clock.GetUtcNow() + DiscordAnswerFailure.HandoverRetry;
+                waiting = waiting with { Failure = waiting.Failure with { RetryAt = later } };
+                binding = await bindings.SetUnansweredAsync(
+                    await bindings.GetAsync(binding.EntityId, ct) ?? binding, waiting, ct);
+                await TellAsync(binding, waiting, texts, ct);
+                RetryDue?.Invoke(binding, later);
+                return true;
+            }
+        }
+        if (waiting.Failure is not { HealsQuickly: true, Retries: 0, RetryAt: not null })
+            await TellAsync(binding, waiting, texts, ct);
         return true;
+    }
+
+    /// <summary>
+    /// Asks the session for the answer it owes, as a bridge turn about the message it already has.
+    /// Called under the binding's gate with the session quiet and that message's failed turn still its
+    /// last, so nothing else is answering. The request ID is stable per attempt: a stop after the
+    /// admission asks for the same turn, never for a second answer. When Discord cannot say whether the
+    /// message still stands, nothing is sent.
+    /// </summary>
+    private async Task<bool> AskAgainAsync(DiscordBinding binding, DiscordUnanswered waiting, CancellationToken ct)
+    {
+        var failure = waiting.Failure!;
+        var awaited = StillAwaited.TryGetValue(binding.ApplicationId, out var check)
+            ? await check(binding, waiting.MessageId, ct) : null;
+        if (awaited is null) return false;
+        if (awaited is false)
+        {
+            // The outage stays open for whoever writes next; this message no longer needs an answer.
+            await bindings.SetUnansweredAsync(binding,
+                waiting with { Failure = failure with { RetryAt = null, Told = true } }, ct);
+            return true;
+        }
+
+        var (provider, handle, attached) = await EnsureConversationAsync(binding, ct);
+        var attempt = failure.Retries + 1;
+        await provider.SendAsync(handle, new ExternalConversationInput(
+            $"unanswered-{waiting.MessageId}-{attempt}",
+            new ExternalRequestor("leaf-discord", "Discord bridge"),
+            RetryDisplayContent,
+            [],
+            new JsonObject
+            {
+                ["transport"] = "discord",
+                ["binding_id"] = attached.BindingId,
+                ["generation"] = attached.Generation,
+                ["owner_user_id"] = attached.OwnerId,
+                ["agent_id"] = attached.AgentId,
+                ["untrusted"] = false,
+                ["unanswered_message_notice"] = new JsonObject { ["message_id"] = waiting.MessageId },
+            }), ct);
+        var current = await bindings.GetAsync(attached.EntityId, ct) ?? attached;
+        await bindings.SetUnansweredAsync(current,
+            waiting with { Failure = failure with { Retries = attempt, RetryAt = null, RetrySent = true } }, ct);
+        logger.LogInformation("Asked again for the answer to Discord message {MessageId} on {BindingId} (attempt {Attempt})",
+            waiting.MessageId, binding.BindingId, attempt);
+        return false;
     }
 
     /// <summary>
@@ -84,7 +171,7 @@ public sealed partial class DiscordConversationCoordinator
             {
                 Failure = (current.Unanswered?.Failure ?? new DiscordAnswerFailure(
                     DiscordAnswerFailure.AdmissionTurn, DiscordAnswerFailure.AdmissionKind,
-                    error, now, [])).With(person),
+                    error, now, [])).MetBy(person),
             };
             current = await bindings.SetUnansweredAsync(current, waiting, ct);
             await TellAsync(current, waiting, [content], ct);
@@ -139,7 +226,8 @@ public sealed partial class DiscordConversationCoordinator
             .Any(message => message.Role == "assistant" && message.Kind == "text");
         return (answered, messages.Reverse()
             .Where(message => message.Role == "user" && message.Kind == "text")
-            .Select(DiscordTranscriptProjection.PersonText).ToArray());
+            .Select(DiscordTranscriptProjection.PersonText)
+            .Where(text => text != RetryDisplayContent).ToArray());
     }
 
     /// <summary>Null when RedCompute could not say; the caller then asks again later.</summary>

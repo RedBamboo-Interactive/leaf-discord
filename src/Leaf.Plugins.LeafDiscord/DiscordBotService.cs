@@ -2301,6 +2301,7 @@ internal sealed class DiscordBotRuntime(
             next.UserVoiceStateUpdated += voiceHandler;
             conversations.Start();
             maintenanceApplicationId = config.ApplicationId;
+            conversations.StillAwaited[config.ApplicationId] = StillAwaitedAsync;
             conversationReconciledHandler = binding =>
             {
                 if (string.Equals(binding.ApplicationId, maintenanceApplicationId,
@@ -4831,6 +4832,30 @@ internal sealed class DiscordBotRuntime(
         }
     }
 
+    /// <summary>Before a late answer: the message still exists, and nobody but this bot wrote after it.</summary>
+    private async Task<bool?> StillAwaitedAsync(DiscordBinding binding, string messageId, CancellationToken ct)
+    {
+        if (client is not { } current || !ulong.TryParse(binding.ConversationId, out var channelId)
+            || !ulong.TryParse(messageId, out var id)) return null;
+        try
+        {
+            var options = new RequestOptions { CancelToken = ct };
+            var channel = current.GetChannel(channelId) as IMessageChannel
+                ?? await current.GetChannelAsync(channelId, options) as IMessageChannel;
+            if (channel is null) return null;
+            if (await channel.GetMessageAsync(id, CacheMode.AllowDownload, options) is null) return false;
+            var later = await ReadMessagesAsync(channel, 20, ct, after: id);
+            return later.All(message => message.AuthorId == current.CurrentUser.Id.ToString()
+                || message.AuthorId == binding.WebhookId);
+        }
+        catch (Exception ex) when (ex is HttpException or HttpRequestException or TimeoutException)
+        {
+            logger.LogWarning("Discord could not say whether message {MessageId} still waits on {BindingId}: {Reason}",
+                messageId, binding.BindingId, ex.Message);
+            return null;
+        }
+    }
+
     private void DetachConversationReconciledHandler()
     {
         if (conversationReconciledHandler is not null)
@@ -4839,6 +4864,9 @@ internal sealed class DiscordBotRuntime(
         if (conversationRetryHandler is not null)
             conversations.RetryDue -= conversationRetryHandler;
         conversationRetryHandler = null;
+        if (maintenanceApplicationId is { } applicationId)
+            conversations.StillAwaited.TryRemove(KeyValuePair.Create(applicationId,
+                (Func<DiscordBinding, string, CancellationToken, Task<bool?>>)StillAwaitedAsync));
         maintenanceApplicationId = null;
     }
 

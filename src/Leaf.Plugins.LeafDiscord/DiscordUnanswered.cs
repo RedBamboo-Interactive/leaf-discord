@@ -82,10 +82,49 @@ internal sealed record DiscordAnswerFailure(
     /// <summary>The person and the owner have been told about this outage.</summary>
     public bool Told { get; init; }
 
+    /// <summary>How many times the session was asked again for the answer it owes.</summary>
+    public int Retries { get; init; }
+
+    /// <summary>When to ask again. Null while an attempt runs, and when no more are due.</summary>
+    public DateTimeOffset? RetryAt { get; init; }
+
+    /// <summary>An attempt was admitted and its turn has not ended yet.</summary>
+    public bool RetrySent { get; init; }
+
+    /// <summary>When an attempt could not be handed to the session, the wait before the same one again.</summary>
+    public static readonly TimeSpan HandoverRetry = TimeSpan.FromMinutes(5);
+
+    private static readonly int[] Delays = [2, 5, 15, 30, 60, 120, 240, 480];
+
+    /// <summary>
+    /// A cut or a passing provider error usually heals within a minute: the first attempt then comes
+    /// before anyone is told. An unknown error (a refused request, say) would most likely repeat, so
+    /// it gets two attempts, and a message that never reached the session has its own durable retry.
+    /// </summary>
+    public bool HealsQuickly => Kind is RestartKind or "transient";
+
+    public DiscordAnswerFailure Scheduled(DateTimeOffset now)
+    {
+        TimeSpan? delay = Kind switch
+        {
+            AdmissionKind => null,
+            OtherKind when Retries < 2 => TimeSpan.FromMinutes(Retries == 0 ? 5 : 60),
+            OtherKind => null,
+            _ when Retries == 0 && HealsQuickly => TimeSpan.FromMinutes(1),
+            _ when Retries < Delays.Length => TimeSpan.FromMinutes(Delays[Retries]),
+            _ => null,
+        };
+        return this with { RetrySent = false, RetryAt = now + delay };
+    }
+
     public DiscordAnswerFailure With(string person)
         => Waiting.Contains(person, StringComparer.Ordinal) || Waiting.Count >= MaxWaiting
             ? this
             : this with { Waiting = [.. Waiting, person] };
+
+    /// <summary>The same outage met by a newer message, which is asked about from the start.</summary>
+    public DiscordAnswerFailure MetBy(string person)
+        => With(person) with { Retries = 0, RetryAt = null, RetrySent = false };
 
     /// <summary>The same for every conversation that fails for the same reason.</summary>
     public string Cause
@@ -111,6 +150,9 @@ internal sealed record DiscordAnswerFailure(
         ["since"] = Since.ToString("O"),
         ["waiting"] = new JsonArray(Waiting.Select(name => (JsonNode?)name).ToArray()),
         ["told"] = Told,
+        ["retries"] = Retries,
+        ["retry_at"] = RetryAt?.ToString("O"),
+        ["retry_sent"] = RetrySent,
     };
 
     public static DiscordAnswerFailure? FromJson(JsonNode? node)
@@ -124,6 +166,9 @@ internal sealed record DiscordAnswerFailure(
                     .OfType<string>().ToArray() ?? [])
             {
                 Told = JsonRead.Bool(data, "told"),
+                Retries = data["retries"] is JsonValue retries && retries.TryGetValue<int>(out var count) ? count : 0,
+                RetryAt = DiscordUnanswered.Time(data, "retry_at"),
+                RetrySent = JsonRead.Bool(data, "retry_sent"),
             }
             : null;
 }
