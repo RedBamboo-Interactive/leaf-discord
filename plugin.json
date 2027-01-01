@@ -7,7 +7,18 @@
   "icon": "ph-discord-logo",
   "color": "indigo",
   "requires": ["entities", "records", "discussions", "assets", "nova"],
-  "backend": { "assembly": "Leaf.Plugins.LeafDiscord" },
+  "backend": {
+    "assembly": "Leaf.Plugins.LeafDiscord",
+    "extensions": [
+      {
+        "id": "nova-discord-unanswered-live",
+        "target": "nova",
+        "slot": "live-event",
+        "contract": "leaf.live-event/1",
+        "description": "Tells the owner in Nova LIVE, once per outage, who on Discord is waiting for an answer and why"
+      }
+    ]
+  },
   "frontend": {
     "package": "leaf-discord-web",
     "settings": {},

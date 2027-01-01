@@ -951,6 +951,22 @@ public sealed class DiscordConversationLeadTests
         public async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, ComputeProvenance? provenance = null, CancellationToken ct = default)
         {
+            // The session read that follows a settled turn: this one completed.
+            if (request.Method == HttpMethod.Get)
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(new JsonObject
+                    {
+                        ["session"] = new JsonObject
+                        {
+                            ["lastTurn"] = new JsonObject
+                            {
+                                ["turnId"] = "turn", ["outcome"] = "completed",
+                                ["endedAt"] = DateTimeOffset.MaxValue.ToString("O"),
+                            },
+                        },
+                    }.ToJsonString()),
+                };
             var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!;
             return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
             {

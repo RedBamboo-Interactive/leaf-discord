@@ -267,6 +267,16 @@ internal static class DiscordTranscriptProjection
         return segments;
     }
 
+    /// <summary>The Discord messages a user record carries: several when queued ones were joined.</summary>
+    internal static IReadOnlyList<string> DiscordMessageIds(ExternalConversationMessage message)
+        => TryParseDisplayRecord(message)?.Inputs.Select(input => input.DiscordMessageId).ToArray()
+           ?? (TryParseEnvelope(message)?.DiscordMessageId is { } id ? [id] : []);
+
+    /// <summary>What a person wrote in a user record, without envelope or channel gap.</summary>
+    internal static string PersonText(ExternalConversationMessage message)
+        => DiscordChannelGaps.StripForDisplay(
+            TryParseEnvelope(message)?.Content ?? message.Content ?? "");
+
     private static DisplayRecord? TryParseDisplayRecord(
         ExternalConversationMessage message)
     {

@@ -341,6 +341,8 @@ public sealed record DiscordBinding(
     /// </summary>
     public string? LastDeliveredSnowflake { get; init; }
     public long? LastDeliveredGeneration { get; init; }
+    /// <summary>The message someone is waiting on, and the outage it met, if any.</summary>
+    internal DiscordUnanswered? Unanswered { get; init; }
     [JsonIgnore]
     public string? WebhookToken { get; init; }
 }
@@ -673,6 +675,13 @@ public sealed class DiscordBindingStore(IEntityStore store)
         }, ct: ct));
     }
 
+    internal async Task<DiscordBinding> SetUnansweredAsync(
+        DiscordBinding binding, DiscordUnanswered? unanswered, CancellationToken ct = default)
+        => Map(await store.PatchAsync(binding.EntityId, new JsonObject
+        {
+            ["unanswered"] = unanswered?.ToJson(),
+        }, ct: ct));
+
     /// <summary>
     /// Records which server map the bound session now holds. Call only after the turn was
     /// handed to the session, so a filtered or failed turn can never hide a map change.
@@ -775,6 +784,7 @@ public sealed class DiscordBindingStore(IEntityStore store)
             LastDeliveredGeneration = data["last_delivered_generation"] is null
                 ? null
                 : JsonRead.Long(data, "last_delivered_generation", 0),
+            Unanswered = DiscordUnanswered.FromJson(data["unanswered"]),
             WebhookToken = JsonRead.String(data, "webhook_token"),
         };
     }

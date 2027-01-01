@@ -63,7 +63,8 @@ public sealed partial class DiscordConversationCoordinator(
     TimeProvider? time = null,
     DiscordConversationLeadStore? leads = null,
     DiscordOutreachApprovalStore? approvals = null,
-    IAssets? ownerTurnAssets = null) : IDisposable
+    IAssets? ownerTurnAssets = null,
+    DiscordUnansweredNotifier? unansweredNotifier = null) : IDisposable
 {
     private readonly TimeProvider clock = time ?? TimeProvider.System;
     private readonly DiscordConversationLeadStore leadStore =
@@ -359,6 +360,8 @@ public sealed partial class DiscordConversationCoordinator(
             binding = await bindings.MarkDeliveredAsync(binding, discordMessageId, ct);
             if (leadContext is not null)
                 await leadStore.RecordAdmittedTurnAsync(binding, discordMessageId, leadContext, now, ct);
+            binding = await FollowAnswerAsync(binding, discordMessageId, admission.MessageUid,
+                requestor.DisplayName, now, addressingRecord, relayContext, ct);
             await deliveries.CancelPendingOutboundAsync(
                 binding.BindingId,
                 binding.Generation,
@@ -837,9 +840,13 @@ public sealed partial class DiscordConversationCoordinator(
             var handle = await provider.OpenAsync(await OpenRequestAsync(nextBinding, nextGeneration,
                 $"discord-clear:{binding.BindingId}:{nextGeneration}:{requestId}"), ct);
             await MarkDeliveredAsOneMessageAsync(nextBinding, handle, ct);
-            return await bindings.AdvanceGenerationAndAttachAsync(
+            var cleared = await bindings.AdvanceGenerationAndAttachAsync(
                 binding, handle, requestId, ct, config.AgentId,
                 config.SessionQualityMode);
+            // A fresh start: nobody waits for the old context's answer any more.
+            return cleared.Unanswered is null
+                ? cleared
+                : await bindings.SetUnansweredAsync(cleared, null, ct);
         }
         finally
         {
@@ -925,7 +932,7 @@ public sealed partial class DiscordConversationCoordinator(
                 || !string.Equals(current.ConversationHandleId, binding.ConversationHandleId,
                     StringComparison.Ordinal))
                 return true;
-            return await ReconcileCoreAsync(current, ct);
+            return await ReconcileCoreAsync(current, ct) && await SettleUnansweredAsync(current, ct);
         }
         finally
         {

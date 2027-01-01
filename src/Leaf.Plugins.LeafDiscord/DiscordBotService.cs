@@ -3169,8 +3169,9 @@ internal sealed class DiscordBotRuntime(
             if (!mentioned && !repliesToBot && !openInvitation && binding.Kind != "dm") return;
             try
             {
-                await conversations.EnqueueNoticeAsync(binding, message.Id.ToString(),
-                    "I could not admit that message. The failure has been recorded in Leaf.");
+                await conversations.ReportFailedAdmissionAsync(binding, message.Id.ToString(),
+                    message.Author.GlobalName ?? message.Author.Username,
+                    message.Content ?? "", ex.Message);
                 maintenance.RequestDrain(binding.BindingId);
             }
             catch (Exception noticeError)

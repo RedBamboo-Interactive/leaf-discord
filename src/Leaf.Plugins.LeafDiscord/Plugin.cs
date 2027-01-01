@@ -90,6 +90,14 @@ public sealed class LeafDiscordPlugin : ILeafPlugin
             sp.GetRequiredService<DiscordBindingStore>(),
             sp.GetRequiredService<DiscordBotConfigurationStore>(),
             sp.GetRequiredService<DiscordAgentResolver>()));
+        services.AddSingleton(sp => new DiscordUnansweredNotifier(
+            sp.GetRequiredKeyedService<IPluginEvents>(PluginId),
+            sp.GetRequiredService<DiscordBindingStore>(),
+            sp.GetRequiredService<DiscordAgentResolver>(),
+            sp.GetRequiredService<ILogger<DiscordUnansweredNotifier>>()));
+        services.AddSingleton(sp => new DiscordNovaExtensions(
+            sp.GetRequiredKeyedService<IPluginExtensions>(PluginId),
+            sp.GetRequiredService<DiscordUnansweredNotifier>()));
         services.AddSingleton<DiscordConversationCoordinator>();
         services.AddSingleton<DiscordAttachmentIngestor>();
         services.AddSingleton<DiscordRestTransport>();
@@ -159,6 +167,7 @@ public sealed class LeafDiscordPlugin : ILeafPlugin
         foreach (var config in await configurations.ListAsync(ct))
             await behaviors.EnsureDefaultsAsync(config, bindings, ct);
         var lifetime = host.GetRequiredService<IHostApplicationLifetime>();
+        host.GetRequiredService<DiscordNovaExtensions>().Start();
         host.GetRequiredService<DiscordCommonsRelayService>()
             .Start(lifetime.ApplicationStopping);
         var bot = host.GetRequiredService<DiscordBotService>();
